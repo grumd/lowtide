@@ -72,9 +72,17 @@ class MTPExperts(MoELayer):
             setattr(self, f"{p}_global", torch.empty(e, 1, dtype=torch.float32))
 
     def _resident_gemm(self, hidden_states, topk_weights, topk_ids):
-        # a draft step is a prefill-phase batch of one row per request: the decode kernels serve it (and are
-        # what a captured draft step may contain); a draft prefill over a prompt takes the prefill kernels
-        is_prefill = get_global_ctx().batch.is_prefill and hidden_states.shape[0] > _DECODE_ROWS
+        # a draft step is a prefill-phase batch of one row per request (verify_t = 1 under draft_graph.py,
+        # or up to _DECODE_ROWS eagerly): the decode kernels serve it (and are what a captured draft step
+        # may contain); a draft prefill over a prompt takes the prefill kernels
+        batch = get_global_ctx().batch
+        is_draft_step = getattr(getattr(batch, "attn_metadata", None), "verify_t", None) == 1
+        is_prefill = (
+            batch.is_prefill
+            and not is_draft_step
+            and not torch.cuda.is_current_stream_capturing()
+            and hidden_states.shape[0] > _DECODE_ROWS
+        )
         return self.quant_method.apply(
             hidden_states, topk_weights, topk_ids, self.quant_method.resident_view(self), layer=self, is_prefill=is_prefill,
         )

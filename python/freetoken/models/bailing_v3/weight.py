@@ -374,7 +374,8 @@ def ftw_side_tensors(model_path: str) -> Iterator[tuple[str, torch.Tensor, str]]
     """ft checkpoint hook: the tensors the text model does not read (vision tower, ``linear_proj``, the MTP
     layer with its NVFP4 experts) as FTW kind ``bailing_raw``, under their checkpoint names and bytes, so the
     FTW stays a complete copy of the checkpoint for MTP and vision later. Never loaded at serve time."""
-    text = getattr(cached_load_hf_config(model_path), "text_config", None)
+    hf_cfg = cached_load_hf_config(model_path)
+    text = getattr(hf_cfg, "text_config", None) or hf_cfg
     n = int(getattr(text, "num_hidden_layers"))
     src = CheckpointSource(download_hf_weight(model_path))
     try:

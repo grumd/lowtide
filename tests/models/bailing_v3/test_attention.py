@@ -46,7 +46,7 @@ class Attn:
         # a permuted row map, so a backend that read rows by position instead of the table would fail
         self.page_table[0] = torch.randperm(ROWS, generator=torch.Generator().manual_seed(3)).to("cuda", torch.int32)
         self.ctx = SimpleNamespace(kv_cache=self.kv, page_table=self.page_table, attn_backend=None, batch=None)
-        for mod in ("freetoken.attention.dsa", "freetoken.models.bailing_v3.attention"):
+        for mod in ("freetoken.attention.dsa", "freetoken.models.bailing_v3.attention", "freetoken.models.bailing_v3.backend"):
             monkeypatch.setattr(f"{mod}.get_global_ctx", lambda: self.ctx)
         self.ctx.attn_backend = BailingV3AttnBackend(config)
 
@@ -150,3 +150,69 @@ def test_head_gate_and_tp2_head_shards(rig, monkeypatch):
     finally:
         op.g_proj.weight = g
     assert rel(ungated, y64) > 20 * rel(yhf, y64)
+
+
+def test_verify_window_matches_decode_without_copying_rows(rig, monkeypatch):
+    """A multi-request verify window (n = 2, t = 4) broadcasts each request's page-table row across its t
+    queries with zero row-table copy and matches step-by-step decode bit for bit."""
+    import freetoken.kernel.triton.glm_dsa_sparse as dsa_sparse
+
+    config, model = rig
+    op = model.model.layers.op_list[5].attention
+    x, _, _ = _case(316, 5)
+    a = Attn(config, monkeypatch)
+    # give request 1 its own disjoint permuted row map (first half req 0, second half req 1)
+    perm = torch.randperm(ROWS, generator=torch.Generator().manual_seed(7)).to("cuda", torch.int32)
+    a.page_table[0, :512] = perm[:512]
+    a.page_table[1, :512] = perm[512:]
+    lens, t = (80, 120), 4
+    # prefill both requests, then capture step-by-step decode reference over the next t tokens
+    for slot, L in enumerate(lens):
+        req = SimpleNamespace(table_idx=slot, device_len=L, extend_len=L, cached_len=0)
+        b = SimpleNamespace(
+            phase="prefill", is_prefill=True, is_decode=False, size=1, reqs=[req], padded_reqs=[req],
+            positions=torch.arange(L, device="cuda"), out_loc=a.page_table[slot, :L].long(),
+        )
+        a.ctx.batch = b
+        a.ctx.attn_backend.prepare_metadata(b)
+        op.forward(x[:L])
+
+    seq = []
+    for j in range(t):
+        reqs = [SimpleNamespace(table_idx=s, device_len=L + j + 1, extend_len=1, cached_len=L + j) for s, L in enumerate(lens)]
+        b = SimpleNamespace(
+            phase="decode", is_prefill=False, is_decode=True, size=2, reqs=reqs, padded_reqs=reqs,
+            positions=torch.tensor([L + j for L in lens], device="cuda"),
+            out_loc=torch.stack([a.page_table[s, L + j] for s, L in enumerate(lens)]).long(),
+            active_table_idx=torch.tensor([0, 1], device="cuda"),
+        )
+        a.ctx.batch = b
+        a.ctx.attn_backend.prepare_metadata(b)
+        seq.append(op.forward(torch.stack([x[L + j] for L in lens])))
+    ref_out = torch.stack(seq, dim=1)  # [2, t, H]
+
+    seen_sel = []
+    real_attn = dsa_sparse.glm_dsa_sparse_attn
+
+    def spy(q, pool, topk_idxs, *args, **kwargs):
+        seen_sel.append((tuple(topk_idxs.shape), topk_idxs.data_ptr()))
+        return real_attn(q, pool, topk_idxs, *args, **kwargs)
+
+    monkeypatch.setattr(dsa_sparse, "glm_dsa_sparse_attn", spy)
+    be = a.ctx.attn_backend
+    be.init_capture_verify(2, t)
+    be.set_verify_n(2)
+    be.stage_verify_round([0, 1], [L + t for L in lens], pad_table_idx=0)
+    reqs = [SimpleNamespace(table_idx=s, device_len=L + t, extend_len=t, cached_len=L) for s, L in enumerate(lens)]
+    win_x = torch.cat([x[L : L + t] for L in lens])
+    vb = SimpleNamespace(
+        phase="prefill", is_prefill=True, is_decode=False, size=2, reqs=reqs, padded_reqs=reqs,
+        mtp_verify=True,
+        positions=torch.cat([torch.arange(L, L + t, device="cuda") for L in lens]),
+        out_loc=torch.cat([a.page_table[s, L : L + t] for s, L in enumerate(lens)]).long(),
+    )
+    vb.attn_metadata = be.make_verify_metadata()
+    a.ctx.batch = vb
+    got = op.forward(win_x).view(2, t, -1)
+    assert seen_sel == [((2, 1, ROWS), vb.attn_metadata.rows.data_ptr())]
+    assert torch.equal(got, ref_out), rel(got, ref_out)

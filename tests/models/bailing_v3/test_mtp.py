@@ -139,3 +139,35 @@ def test_draft_step_metadata_matches_the_prefill_rows(rig, monkeypatch):
     assert rel(out.float().cpu(), full[n - 1 :]) < 2e-2, rel(out.float().cpu(), full[n - 1 :])
     w = model.lm_head.weight.float().cpu()
     assert (out.float().cpu() @ w.t()).argmax(-1).item() == (full[n - 1 :] @ w.t()).argmax(-1).item()
+
+
+def test_draft_step_uses_decode_kernel_above_8_rows(rig, monkeypatch):
+    """A captured/staged draft step (``verify_t = 1``) with ``bs > _DECODE_ROWS`` (e.g. max_running_req = 12)
+    keeps the decode expert kernel instead of switching to the prefill grouped-GEMM."""
+    from types import SimpleNamespace
+
+    config, model = rig
+    ex = model.mtp.layer.mlp.experts
+    seen = []
+    real_apply = ex.quant_method.apply
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get("is_prefill"))
+        return real_apply(*args, **kwargs)
+
+    monkeypatch.setattr(ex.quant_method, "apply", spy)
+    bs = 12
+    x = torch.randn(bs, config.hidden_size, device="cuda", dtype=torch.bfloat16)
+    tw = torch.full((bs, config.num_experts_per_tok), 1.0 / config.num_experts_per_tok, device="cuda", dtype=torch.float32)
+    ti = torch.arange(config.num_experts_per_tok, device="cuda", dtype=torch.int32).expand(bs, -1).contiguous()
+
+    # draft step with verify_t = 1 -> decode kernel even at bs = 12
+    ctx = SimpleNamespace(batch=SimpleNamespace(is_prefill=True, attn_metadata=SimpleNamespace(verify_t=1)))
+    monkeypatch.setattr("freetoken.models.bailing_v3.mtp.get_global_ctx", lambda: ctx)
+    ex._resident_gemm(x, tw, ti)
+
+    # prompt prefill of the same width (no verify_t) -> prefill kernel
+    ctx.batch = SimpleNamespace(is_prefill=True, attn_metadata=SimpleNamespace())
+    ex._resident_gemm(x, tw, ti)
+
+    assert seen == [False, True]

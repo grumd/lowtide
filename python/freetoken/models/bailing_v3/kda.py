@@ -89,8 +89,7 @@ class BailingV3KDA(BaseOP):
 
     def select_verify_width(self, t: int) -> None:
         """After a captured verify of width ``t`` (no Python ran): the commit reads that width's buffers."""
-        if t in self._verify_by_t:
-            self._verify = self._verify_by_t[t]
+        self._verify = self._verify_by_t[t]
 
     def _verify_buffers(self, n: int, t: int, dtype, device, km1: int) -> KDAVerifyBuffers:
         buf = self._verify_by_t.get(t)

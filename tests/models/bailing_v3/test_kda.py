@@ -185,3 +185,10 @@ def test_verify_window_is_decode_and_the_commit_keeps_the_accepted_rows(rig, mon
         conv, rec = states[L - 1]
         assert torch.equal(pool.conv_states[li, s], conv[s]), (i, L)
         assert torch.equal(pool.recurrent_states[li, s], rec[s]), (i, L)
+
+
+def test_select_verify_width_raises_on_unknown_width(rig):
+    _, model = rig
+    op = model.model.layers.op_list[3].attention
+    with pytest.raises(KeyError):
+        op.select_verify_width(999)

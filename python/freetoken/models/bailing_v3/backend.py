@@ -51,12 +51,13 @@ class BailingV3AttnBackend(DSAAttnBackend):
         n = total // t
         q_pos = md.kvlen.view(n, 1) - t + torch.arange(t, device=self.device, dtype=torch.int32)
         width = md.rows.shape[-1]
-        sel = md.rows.unsqueeze(1).expand(n, t, width).reshape(total, 1, width)
+        # broadcast the request's row list across its t query rows with stride 0 (no [n*t, width] copy)
+        sel = md.rows.unsqueeze(1)
         kv_format = getattr(self.kvcache, "kv_format", NONE)
         scale = self.kvcache.latent_scale(layer_id) if kv_format.quantized else None
         o = glm_dsa_sparse_attn(
-            q_cat.view(total, 1, h, d), self.kvcache.latent_rows(layer_id), sel, self.sm_scale,
-            counts=(q_pos + 1).reshape(total, 1), d_v=self.kv_lora_rank,
+            q_cat.view(n, t, h, d), self.kvcache.latent_rows(layer_id), sel, self.sm_scale,
+            counts=q_pos + 1, d_v=self.kv_lora_rank,
             force_splits=_split_count(1, 1, h, width, q_cat.device), kv_format=kv_format, scale=scale,
         )
         return o.view(total, h, self.kv_lora_rank)

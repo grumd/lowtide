@@ -74,3 +74,20 @@ def test_fp8_declaration_dropped_nvfp4_experts_kept():
     assert spec.key_pattern.match("model.layers.3.mlp.shared_experts.up_proj.weight") is None
     # bank layers start at the first MoE layer; the MTP layer (42) has none
     assert [spec.layer_to_bank(i, config) for i in (1, 2, 41, 42)] == [None, 0, 39, None]
+
+
+def test_ftw_side_tensors_accepts_text_only_config(monkeypatch):
+    from freetoken.models.bailing_v3 import weight as wmod
+    from freetoken.models.hy4.weight import _DictSource
+    from freetoken.utils.hf import RawConfigShim
+
+    text_only = RawConfigShim({"num_hidden_layers": 2})
+    tensors = {
+        "model.layers.0.input_layernorm.weight": torch.zeros(4, dtype=torch.bfloat16),
+        "model.layers.2.enorm.weight": torch.ones(4, dtype=torch.bfloat16),
+    }
+    monkeypatch.setattr(wmod, "cached_load_hf_config", lambda _: text_only)
+    monkeypatch.setattr(wmod, "download_hf_weight", lambda p: p)
+    monkeypatch.setattr(wmod, "CheckpointSource", lambda _: _DictSource(tensors))
+    got = [(name, kind) for name, _, kind in wmod.ftw_side_tensors("dummy")]
+    assert got == [("model.layers.2.enorm.weight", wmod.RAW_FTW_KIND)]
