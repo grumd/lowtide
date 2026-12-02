@@ -56,8 +56,12 @@ __launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE, 1)
 static __global__ void quantize_q8_1(
         const src_t * x_ptr, void * vy_ptr,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t ne0, const uint32_t ne1, const uint3 ne2) {
+        const int64_t ne0, const uint32_t ne1, const uint3 ne2, const int64_t * active_count) {
     ggml_cuda_pdl_lc();
+    // FreeToken: skip empty miss pass in overlapped decode without host sync
+    if (active_count != nullptr && active_count[0] == 0) {
+        return;
+    }
     const src_t * GGML_CUDA_RESTRICT x  = x_ptr;
     void        * GGML_CUDA_RESTRICT vy = vy_ptr;
     const int64_t i0 = (int64_t)blockDim.x*blockIdx.x + threadIdx.x;
@@ -599,7 +603,8 @@ template <typename src_t>
 void quantize_row_q8_1_cuda(
         const src_t * x, const int32_t * ids, void * vy, const ggml_type type_src0,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
+        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream,
+        const int64_t * active_count) {
     GGML_ASSERT(!ids);
     GGML_ASSERT(ne0 % QK8_1 == 0);
 
@@ -609,7 +614,7 @@ void quantize_row_q8_1_cuda(
     const dim3 num_blocks(block_num_x, ne1, ne2*ne3);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, block_size, 0, stream);
-    ggml_cuda_kernel_launch(quantize_q8_1<src_t>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+    ggml_cuda_kernel_launch(quantize_q8_1<src_t>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv, active_count);
     GGML_UNUSED(type_src0);
 }
 
@@ -739,7 +744,7 @@ void quantize_mmq_fp4_cuda(
 
 #define FREETOKEN_QUANTIZE_INSTANCES(src_t)                                                                              \
     template void quantize_row_q8_1_cuda<src_t>(const src_t *, const int32_t *, void *, ggml_type, int64_t, int64_t,    \
-        int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, cudaStream_t);                                             \
+        int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, cudaStream_t, const int64_t *);                           \
     template void quantize_mmq_q8_1_cuda<src_t>(const src_t *, const int32_t *, void *, ggml_type, int64_t, int64_t,    \
         int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, cudaStream_t);                                             \
     template void quantize_scatter_mmq_q8_1_cuda<src_t>(const src_t *, const int32_t *, void *, ggml_type, int64_t,     \

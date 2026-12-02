@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, Callable, ClassVar
 
-from ..ggml_types import has_expert_scales, has_weight_scale, is_quantized, type_name
+from ..ggml_types import can_raw_shard_cols, has_expert_scales, has_weight_scale, is_quantized, type_name
+from ..moe.gguf import gguf_use_expert_parallel
 from ..names import NameMap
 from ..quant_backend import get_quant_backend
 from ..registry import LayerKind, method_class, register_dialect
-from ..scheme import QuantKind, QuantScheme, gguf_scheme
+from ..scheme import QuantKind, QuantScheme, gguf_scheme, gguf_types
 from .base import QuantConfig, Stored
 
 
@@ -31,6 +33,9 @@ class GGUFConfig(QuantConfig):
         self.to_gguf = to_gguf
         self.expert_scales = has_expert_scales(tensor_types)
         self.weight_scales = any(n.endswith(".scale") and has_weight_scale(tensor_types, n.removesuffix(".scale")) for n in tensor_types)
+        self._down_expert_types = tuple(
+            t for n, t in tensor_types.items() if n.endswith(".ffn_down_exps.weight")
+        )
 
     @classmethod
     def claims(cls, q: dict[str, Any]) -> bool:
@@ -75,6 +80,17 @@ class GGUFConfig(QuantConfig):
         return scheme
 
     def get_quant_method(self, layer: Any, prefix: str):
+        if layer.quant_layer_kind is LayerKind.LINEAR:
+            local_k = getattr(layer, "local_input_size", None)
+            full_k = getattr(layer, "full_input_size", local_k)
+            if local_k is not None and local_k != full_k:
+                scheme = self.scheme_for(prefix)
+                if scheme is not None and any(not can_raw_shard_cols(t, local_k) for t in gguf_types(scheme)):
+                    # Non-block-aligned RowParallel K_local falls back to BF16 (loader dequantizes + slices)
+                    cfg = self.layer_config(layer, LayerKind.LINEAR, None)
+                    return method_class(QuantKind.NONE, LayerKind.LINEAR)(
+                        cfg, get_quant_backend().select(LayerKind.LINEAR, QuantKind.NONE)
+                    )
         if layer.quant_layer_kind is not LayerKind.MOE:
             return super().get_quant_method(layer, prefix)
         # every expert layer loads its GGUF banks, float experts included; the GGUF MoE kernel picks how to multiply them
@@ -83,7 +99,13 @@ class GGUFConfig(QuantConfig):
             raise NotImplementedError(f"experts {prefix!r} are stored as {parts} GGUF tensors per projection")
         # the scale bank is per file, so every MoE layer keeps one bank set
         scheme = gguf_scheme((p[0] for p in parts), scaled=self.expert_scales)
-        cfg = self.layer_config(layer, LayerKind.MOE, scheme)
+        ep = gguf_use_expert_parallel(
+            self._down_expert_types or (parts[-1][0],),
+            layer.intermediate_size,
+            layer.tp_size,
+            has_bias=bool(layer.has_bias),
+        )
+        cfg = replace(self.layer_config(layer, LayerKind.MOE, scheme), expert_parallel=ep)
         return method_class(QuantKind.GGUF, LayerKind.MOE)(cfg, get_quant_backend().select(LayerKind.MOE, QuantKind.GGUF))
 
 

@@ -600,6 +600,7 @@ struct MultiIndexExchangeParams {
     const int64_t* __restrict__ slot_ptrs;    // [B] device, base addr of each bank's slot cache
     const int64_t* __restrict__ host_ptrs;    // [B] device, GPU-visible base addr of each bank's host pool
     const int64_t* __restrict__ feat_bytes;   // [B] device, per-row bytes (multiple of 16)
+    const int64_t* __restrict__ host_strides; // [B] device or null: byte stride between host pool rows
     const int32_t* __restrict__ slots;        // [L]
     const int32_t* __restrict__ rows;         // [L] host pool rows read into the slots
     const int32_t* __restrict__ store_rows;   // [L] host pool rows the slots' old bytes go to
@@ -620,20 +621,21 @@ __global__ __launch_bounds__(kNumThreads) void fast_index_exchange_multi(
     auto* host = reinterpret_cast<uint8_t*>(p.host_ptrs[b]);
     auto* slot = reinterpret_cast<uint8_t*>(p.slot_ptrs[b]);
     const int64_t feat = p.feat_bytes[b];
+    const int64_t h_stride = p.host_strides ? p.host_strides[b] : feat;
     const int64_t units = feat >> 4;  // 16-byte (uint4) units per row; feat % 16 == 0
     const int64_t total = p.valid_length[0] * units;
     const int64_t stride = static_cast<int64_t>(kBlocksPerBank) * kNumThreads;
     for (int64_t u = static_cast<int64_t>(blk) * kNumThreads + threadIdx.x; u < total; u += stride) {
         const int64_t i = u / units;
         const int64_t col = (u - i * units) << 4;  // byte offset within the row
-        auto* h = reinterpret_cast<uint4*>(host + static_cast<int64_t>(p.rows[i]) * feat + col);
+        auto* h = reinterpret_cast<uint4*>(host + static_cast<int64_t>(p.rows[i]) * h_stride + col);
         auto* s = reinterpret_cast<uint4*>(slot + static_cast<int64_t>(p.slots[i]) * feat + col);
         const int32_t mode = p.write_back[i];
         if (mode == 0) {
             *s = *h;
             continue;
         }
-        auto* o = reinterpret_cast<uint4*>(host + static_cast<int64_t>(p.store_rows[i]) * feat + col);
+        auto* o = reinterpret_cast<uint4*>(host + static_cast<int64_t>(p.store_rows[i]) * h_stride + col);
         const uint4 old = *s;
         if (mode == 2) {
             *o = old;
@@ -655,24 +657,32 @@ struct MultiIndexExchangeKernel {
         tvm::ffi::TensorView rows,
         tvm::ffi::TensorView store_rows,
         tvm::ffi::TensorView write_back,
-        tvm::ffi::TensorView num_indices
+        tvm::ffi::TensorView num_indices,
+        tvm::ffi::Optional<tvm::ffi::TensorView> host_strides
     ) {
         using namespace host;
         auto device = SymbolicDevice{};
         auto B = SymbolicSize{"num_banks"};
         auto L = SymbolicSize{"indices length"};
 
-        TensorMatcher({B}).with_dtype<int64_t>().with_device<kDLCUDA>(device)
+        TensorMatcher({B}).with_dtype<int64_t>().with_device<kDLCUDA, kDLROCM>(device)
             .verify(slot_ptrs).verify(host_ptrs).verify(feat_bytes);
-        TensorMatcher({L}).with_dtype<int32_t>().with_device<kDLCUDA>(device)
+        const int64_t* host_strides_ptr = nullptr;
+        if (host_strides.has_value()) {
+            TensorMatcher({B}).with_dtype<int64_t>().with_device<kDLCUDA, kDLROCM>(device)
+                .verify(host_strides.value());
+            host_strides_ptr = static_cast<const int64_t*>(host_strides.value().data_ptr());
+        }
+        TensorMatcher({L}).with_dtype<int32_t>().with_device<kDLCUDA, kDLROCM>(device)
             .verify(slots).verify(rows).verify(store_rows).verify(write_back);
-        TensorMatcher({1}).with_dtype<int64_t>().with_device<kDLCUDA>(device).verify(num_indices);
+        TensorMatcher({1}).with_dtype<int64_t>().with_device<kDLCUDA, kDLROCM>(device).verify(num_indices);
 
         const int num_banks = static_cast<int>(B.unwrap());
         const auto params = MultiIndexExchangeParams{
             static_cast<const int64_t*>(slot_ptrs.data_ptr()),
             static_cast<const int64_t*>(host_ptrs.data_ptr()),
             static_cast<const int64_t*>(feat_bytes.data_ptr()),
+            host_strides_ptr,
             static_cast<const int32_t*>(slots.data_ptr()),
             static_cast<const int32_t*>(rows.data_ptr()),
             static_cast<const int32_t*>(store_rows.data_ptr()),

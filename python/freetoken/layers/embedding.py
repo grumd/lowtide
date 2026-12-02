@@ -8,7 +8,7 @@ from freetoken.distributed import DistributedCommunicator, get_tp_info
 from freetoken.utils import div_ceil, init_logger, nvtx_annotate
 
 from .base import BaseOP
-from .quantization import LayerKind, QuantConfig, quant_method_for
+from .quantization import LayerKind, QuantConfig, QuantKind, quant_method_for
 
 logger = init_logger(__name__)
 
@@ -54,7 +54,7 @@ class VocabParallelEmbedding(BaseOP):
     @nvtx_annotate("Embedding")
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         w = getattr(self, "weight", None)
-        if x.is_cuda and w is not None and not w.is_cuda:
+        if x.is_cuda and w is not None and not w.is_cuda and self.quant_method.kind is QuantKind.NONE:
             from freetoken.kernel.triton.host_embedding import host_embedding
 
             start, length = self.vocab_range

@@ -305,44 +305,96 @@ class EngineConfig:
     def _apply_external_mtp(self, model_config: ModelConfig) -> ModelConfig:
         """--mtp file: the draft head comes from the standalone artifact.
 
-        `mtp_path` is the artifact directory (or a single .safetensors shard whose
-        family config.json sits next to it). Validates the artifact against the
-        base model's geometry (a mismatched draft silently produces garbage
-        tokens — fail loudly at parse time), then overrides the draft-head fields:
-        mtp_num_layers from the artifact config, mtp_enabled forced on (the env
-        gate only ever covered the in-checkpoint draft)."""
+        ``mtp_path`` is an artifact directory, a single ``.safetensors`` shard (with
+        config.json next to it), or a Strata ``.gguf`` MTP pack. Validates geometry
+        against the base model, adds the MTP layer ids to the QSA attention group, and
+        enables ``qwen4_args.mtp_enabled``."""
+        from freetoken.layers.quantization.ggml_types import block_size, is_quantized, type_name
+        from freetoken.models.config import FullAttentionGroupConfig
+        from freetoken.models.gguf.reader import gguf_tensor_index, is_gguf_path
         from freetoken.models.qwen4_exp.weight import validate_mtp_compat
 
-        artifact_hf = cached_load_hf_config(mtp_artifact_dir(self.mtp_path))
         spec = get_model_spec(self.hf_config.architectures[0])
         if spec.module != "freetoken.models.qwen4_exp":
             raise ValueError(
                 f"--mtp file is only supported for the qwen4_exp family, not {spec.module}"
             )
-        artifact_parse = _load_attr(get_model_spec(artifact_hf.architectures[0]).module, "parse_config")
-        artifact_cfg = artifact_parse(artifact_hf)
-        validate_mtp_compat(model_config, artifact_cfg, self.mtp_path)
-        num_layers = int(getattr(artifact_cfg.qwen4_args, "mtp_num_layers", 0) or 0)
-        if num_layers <= 0:
-            raise ValueError(
-                f"mtp artifact {self.mtp_path!r}: no mtp_num_hidden_layers in its config"
-            )
-        # Re-parse the family config with the draft count folded in: the draft
-        # layer rides the QSA group (ids continue after the main stack) and the
-        # pool depth derives from text.mtp_num_hidden_layers at PARSE time --
-        # patching qwen4_args afterwards leaves the draft layer unregistered
-        # (qsa_forward KeyError on the draft layer id).
-        from freetoken.utils.hf import RawConfigShim
-
-        quant = model_config.quant
-        data = self.hf_config.to_dict()
-        text = data.get("text_config") or data
-        text["mtp_num_hidden_layers"] = num_layers
-        model_config = _load_attr(spec.module, spec.parse_config)(RawConfigShim(data))
-        model_config = replace(model_config, quant=quant)
+        ggml_expert_types: tuple[int, int] | None = None
+        if is_gguf_path(self.mtp_path):
+            index = gguf_tensor_index(self.mtp_path)
+            if not any(name.startswith("mtp.") for name in index):
+                raise ValueError(f"mtp artifact {self.mtp_path!r}: no mtp.* tensors in GGUF")
+            layer_ids = sorted({
+                int(name.split(".")[2])
+                for name in index
+                if name.startswith("mtp.layers.") and len(name.split(".")) > 2 and name.split(".")[2].isdigit()
+            })
+            num_layers = len(layer_ids)
+            if num_layers <= 0:
+                raise ValueError(f"mtp artifact {self.mtp_path!r}: no mtp.layers.* tensors in GGUF")
+            # Validate geometry from tensor shapes against the base model.
+            q4 = model_config.qwen4_args
+            gu = index["mtp.layers.0.mlp.experts.gate_up_proj"]
+            dn = index["mtp.layers.0.mlp.experts.down_proj"]
+            checks = [
+                ("hidden_size", model_config.hidden_size, int(gu.ne[0])),
+                ("moe_intermediate_size", model_config.moe_intermediate_size, int(gu.ne[1]) // 2),
+                ("num_experts", model_config.num_experts, int(gu.ne[2])),
+                ("hc_state_width", q4.hc_count * model_config.hidden_size, int(index["mtp.pre_fc_norm_hidden.weight"].ne[0])),
+                ("hc_lowrank", q4.hc_lowrank, int(index["mtp.hyper_connection_mixer.input_mix_weight_down.weight"].ne[1])),
+                ("shared_expert_intermediate_size", model_config.shared_expert_intermediate_size, int(index["mtp.layers.0.mlp.shared_expert.down_proj.weight"].ne[0])),
+            ]
+            bad = [f"{k}: model {a} vs artifact {b}" for k, a, b in checks if a != b]
+            if bad:
+                raise ValueError(f"MTP GGUF artifact mismatch ({self.mtp_path}): " + "; ".join(bad))
+            if is_quantized(gu.ggml_type) != is_quantized(dn.ggml_type):
+                raise ValueError(
+                    f"MTP GGUF artifact {self.mtp_path!r}: mixed float/quantized experts "
+                    f"({type_name(gu.ggml_type)}/{type_name(dn.ggml_type)}) not supported"
+                )
+            if is_quantized(gu.ggml_type):
+                tp_size = self.tp_info.size
+                if model_config.moe_intermediate_size % tp_size != 0:
+                    raise ValueError(f"MTP GGUF: moe_intermediate_size {model_config.moe_intermediate_size} not divisible by tp_size {tp_size}")
+                i_loc = model_config.moe_intermediate_size // tp_size
+                bs_dn = block_size(dn.ggml_type)
+                if i_loc % bs_dn != 0:
+                    raise ValueError(
+                        f"MTP GGUF {type_name(dn.ggml_type)} down_proj local intermediate {i_loc} "
+                        f"is not aligned to block size {bs_dn} at tp_size={tp_size}"
+                    )
+                ggml_expert_types = (int(gu.ggml_type), int(dn.ggml_type))
+        else:
+            artifact_hf = cached_load_hf_config(mtp_artifact_dir(self.mtp_path))
+            artifact_parse = _load_attr(get_model_spec(artifact_hf.architectures[0]).module, "parse_config")
+            artifact_cfg = artifact_parse(artifact_hf)
+            validate_mtp_compat(model_config, artifact_cfg, self.mtp_path)
+            num_layers = int(getattr(artifact_cfg.qwen4_args, "mtp_num_layers", 0) or 0)
+            if num_layers <= 0:
+                raise ValueError(
+                    f"mtp artifact {self.mtp_path!r}: no mtp_num_hidden_layers in its config"
+                )
+        # Register the MTP draft layers on the QSA attention group (ids continue after main layers).
+        mtp_ids = tuple(range(model_config.num_layers, model_config.num_layers + num_layers))
+        new_groups = []
+        for g in model_config.attention_groups:
+            if isinstance(g, FullAttentionGroupConfig) and g.index_ratio > 1:
+                base_ids = tuple(lid for lid in g.layer_ids if lid < model_config.num_layers)
+                new_groups.append(
+                    replace(g, layer_ids=base_ids + mtp_ids, num_index_layers=len(base_ids) + len(mtp_ids))
+                )
+            else:
+                new_groups.append(g)
         return replace(
             model_config,
-            qwen4_args=replace(model_config.qwen4_args, mtp_num_layers=num_layers, mtp_enabled=True),
+            attention_groups=tuple(new_groups),
+            mtp_enabled=True,
+            qwen4_args=replace(
+                model_config.qwen4_args,
+                mtp_num_layers=num_layers,
+                mtp_enabled=True,
+                mtp_ggml_expert_types=ggml_expert_types,
+            ),
         )
 
     @property

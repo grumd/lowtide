@@ -96,7 +96,18 @@ def uses_mmvq(ggml_type: int, m: int) -> bool:
 
 
 def mul_mat_id(
-    w: torch.Tensor, ggml_type: int, x: torch.Tensor, ids: torch.Tensor, scale: torch.Tensor | None = None, inactive: bool = False
+    w: torch.Tensor,
+    ggml_type: int,
+    x: torch.Tensor,
+    ids: torch.Tensor,
+    scale: torch.Tensor | None = None,
+    inactive: bool = False,
+    *,
+    out: torch.Tensor | None = None,
+    xq: torch.Tensor | None = None,
+    active_count: torch.Tensor | None = None,
+    preserve_inactive: bool = False,
+    active_experts: int = 0,
 ) -> torch.Tensor:
     """Per-route expert GEMM over ``w[E, N, row_bytes]``: returns ``[T, k, N]`` in ``x``'s dtype; ``x`` is ``[T, K]`` (shared by the k routes) or ``[T, k, K]``.
 
@@ -104,10 +115,14 @@ def mul_mat_id(
     ``inactive`` says ``ids`` may hold -1 (hybrid decode's CPU routes): those rows come back zero. Above ``mmvq_max_tokens`` it costs a memset and a zeroing pass, so pass it only then.
     """
     t, top_k = ids.shape
-    out = torch.empty(t, top_k, w.shape[1], dtype=x.dtype, device=x.device)
+    if out is None:
+        out = torch.empty(t, top_k, w.shape[1], dtype=x.dtype, device=x.device)
     if t > mmvq_max_tokens(ggml_type):
         _check_mmq_tail(w, ggml_type, x.shape[-1])
-    _module().mul_mat_id(w, ggml_type, (x.unsqueeze(1) if x.dim() == 2 else x).contiguous(), ids, out, scale, inactive)
+    _module().mul_mat_id(
+        w, ggml_type, (x.unsqueeze(1) if x.dim() == 2 else x).contiguous(), ids, out, scale, inactive,
+        xq, active_count, preserve_inactive, active_experts,
+    )
     return out
 
 
@@ -120,6 +135,11 @@ def mul_mat_id_glu(
     limit: float = 0.0,
     gate_scale: torch.Tensor | None = None,
     up_scale: torch.Tensor | None = None,
+    *,
+    out: torch.Tensor | None = None,
+    xq: torch.Tensor | None = None,
+    active_count: torch.Tensor | None = None,
+    preserve_inactive: bool = False,
 ) -> torch.Tensor:
     """``glu(gate, up)`` per route in one pass for small ``T``: ``w[E, 2I, row_bytes]`` holds gate rows then up rows; returns ``[T, k, I]`` in ``x``'s dtype.
 
@@ -127,8 +147,12 @@ def mul_mat_id_glu(
     ``gate_scale`` / ``up_scale`` are fp32 ``[E]`` views that multiply each NVFP4 expert's gate / up results before the glu.
     """
     t, top_k = ids.shape
-    out = torch.empty(t, top_k, w.shape[1] // 2, dtype=x.dtype, device=x.device)
-    _module().mul_mat_id_glu(w, ggml_type, x.contiguous(), ids, out, glu, limit, gate_scale, up_scale)
+    if out is None:
+        out = torch.empty(t, top_k, w.shape[1] // 2, dtype=x.dtype, device=x.device)
+    _module().mul_mat_id_glu(
+        w, ggml_type, x.contiguous(), ids, out, glu, limit, gate_scale, up_scale,
+        xq, active_count, preserve_inactive,
+    )
     return out
 
 
@@ -136,6 +160,34 @@ def moe_weighted_sum(y: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
     """``sum_j weights[t, j] * y[t, j, :]`` over ``y[T, k, N]``, accumulated in fp32 and returned in ``y``'s dtype."""
     out = torch.empty(y.shape[0], y.shape[2], dtype=y.dtype, device=y.device)
     _module().moe_weighted_sum(y.contiguous(), weights.float().contiguous(), out)
+    return out
+
+
+def split_hit_miss_ids(
+    ids: torch.Tensor, evict_slots: torch.Tensor, num_copy: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Split slot ``ids`` into ``(hit_ids, miss_ids)`` against ``evict_slots[:num_copy]``; ``-1`` stays ``-1``."""
+    hit_ids = torch.empty_like(ids)
+    miss_ids = torch.empty_like(ids)
+    _module().split_hit_miss_ids(ids.contiguous(), evict_slots.contiguous(), num_copy, hit_ids, miss_ids)
+    return hit_ids, miss_ids
+
+
+def moe_weighted_sum_merge(
+    y_a: torch.Tensor,
+    y_b: torch.Tensor | None,
+    weights: torch.Tensor,
+    cpu_y: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """``cpu_y + sum_j weights[t, j] * (y_a[t, j, :] + y_b[t, j, :])`` in fp32, rounded once to ``y_a``'s dtype."""
+    out = torch.empty(y_a.shape[0], y_a.shape[2], dtype=y_a.dtype, device=y_a.device)
+    _module().moe_weighted_sum_merge(
+        y_a.contiguous(),
+        None if y_b is None else y_b.contiguous(),
+        weights.float().contiguous(),
+        None if cpu_y is None else cpu_y.contiguous(),
+        out,
+    )
     return out
 
 
@@ -157,15 +209,33 @@ def get_rows(w: torch.Tensor, ggml_type: int, k: int, ids: torch.Tensor, dtype: 
     return out
 
 
+def hc_up_gate_mix_q8_0(
+    lora: torch.Tensor,
+    w_up: torch.Tensor,
+    rn: torch.Tensor,
+    hc_count: int,
+    h_lo: int = 0,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Fused ``hc_silu(lora / hc_count) -> Q8_0 up GEMV -> hc_gate_mix`` for small-M (1..8) bf16 decode/verify."""
+    if out is None:
+        out = torch.empty(rn.shape[0], rn.shape[1] // hc_count, dtype=rn.dtype, device=rn.device)
+    _module().hc_up_gate_mix_q8_0(lora, w_up, rn, hc_count, h_lo, out)
+    return out
+
+
 __all__ = [
     "dequantize",
     "get_rows",
+    "hc_up_gate_mix_q8_0",
     "load_module",
     "mmvq_max_tokens",
     "moe_weighted_sum",
+    "moe_weighted_sum_merge",
     "mul_mat",
     "mul_mat_id",
     "mul_mat_id_glu",
     "quantize_q8_1",
+    "split_hit_miss_ids",
     "uses_mmvq",
 ]

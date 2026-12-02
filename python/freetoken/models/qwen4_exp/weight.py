@@ -1134,19 +1134,105 @@ def validate_mtp_compat(main_config, artifact_config, mtp_path: str) -> None:
         )
 
 
+def _iter_external_mtp_gguf_weights(
+    mtp_path: str, device, config, tp
+) -> Iterator[tuple[str, "torch.Tensor"]]:
+    """Yield TP-sharded ``mtp.*`` weights for ``Qwen4ExpMTP`` from a Strata ``.gguf`` MTP pack."""
+    from freetoken.layers.quantization.ggml_types import is_quantized, row_bytes
+    from freetoken.models.gguf.experts import _device_bank, _expert_rows
+    from freetoken.models.gguf.reader import gguf_tensor_index
+    from freetoken.models.gguf.tensors import float_tensor
+
+    index = gguf_tensor_index(mtp_path)
+
+    def _f(name: str) -> torch.Tensor:
+        return float_tensor(index[f"mtp.{name}.weight"])
+
+    def _pad_rows(w: torch.Tensor, pad_to: int) -> torch.Tensor:
+        rem = (-w.shape[0]) % pad_to
+        if not rem:
+            return w
+        return torch.cat([w, torch.zeros(rem, *w.shape[1:], dtype=w.dtype)], dim=0)
+
+    def _emit(name: str, w: torch.Tensor) -> tuple[str, torch.Tensor]:
+        return name, tp_shard_key(name, w, config, tp)
+
+    sa, mlp = "layers.0.self_attn", "layers.0.mlp"
+    for leaf in (
+        "pre_fc_norm_embedding",
+        "pre_fc_norm_hidden",
+        "fc_embedding",
+        "fc_hidden",
+        f"{sa}.o_proj",
+        f"{sa}.q_norm",
+        f"{sa}.k_norm",
+        f"{sa}.indexer.index_qk_proj",
+        f"{sa}.indexer.q_layernorm",
+        f"{sa}.indexer.k_layernorm",
+        f"{mlp}.gate",
+        f"{mlp}.shared_expert_gate",
+        f"{mlp}.shared_expert.down_proj",
+        "hyper_connection_mixer.hc_norm",
+        "hyper_connection_mixer.input_mix_weight_down",
+        "hyper_connection_mixer.input_mix_weight_up",
+    ):
+        yield _emit(f"mtp.{leaf}.weight", _f(leaf))
+    yield _emit(f"mtp.{sa}.qkv_proj.weight", torch.cat([_f(f"{sa}.{p}_proj") for p in "qkv"], dim=0))
+    yield _emit(
+        f"mtp.{mlp}.shared_expert.gate_up_proj.weight",
+        torch.cat([_f(f"{mlp}.shared_expert.gate_proj"), _f(f"{mlp}.shared_expert.up_proj")], dim=0),
+    )
+    for hc in (f"layers.0.attn_hyper_connection", f"layers.0.mlp_hyper_connection"):
+        yield _emit(f"mtp.{hc}.hc_norm.weight", _f(f"{hc}.hc_norm"))
+        yield _emit(f"mtp.{hc}.input_mix_weight_up.weight", _f(f"{hc}.input_mix_weight_up"))
+        down = torch.cat([_f(f"{hc}.input_mix_weight_down"), _f(f"{hc}.block_inject_weight")], dim=0)
+        yield _emit(f"mtp.{hc}.input_mix_weight_down_block_inject.weight", _pad_rows(down, 16))
+
+    gu_info = index[f"mtp.{mlp}.experts.gate_up_proj"]
+    dn_info = index[f"mtp.{mlp}.experts.down_proj"]
+    gu_raw = _expert_rows(gu_info)
+    dn_raw = _expert_rows(dn_info)
+    r, sz = tp.rank, tp.size
+    moe_i = config.moe_intermediate_size
+    i_loc = div_even(moe_i, sz)
+    if sz > 1:
+        lo, hi = r * i_loc, (r + 1) * i_loc
+        gu_raw = torch.cat([gu_raw[:, lo:hi], gu_raw[:, moe_i + lo : moe_i + hi]], dim=1).contiguous()
+        if is_quantized(dn_info.ggml_type):
+            rb_loc = row_bytes(dn_info.ggml_type, i_loc)
+            dn_raw = dn_raw[:, :, r * rb_loc : (r + 1) * rb_loc].contiguous()
+        else:
+            dn_raw = dn_raw[:, :, lo:hi].contiguous()
+    if is_quantized(gu_info.ggml_type):
+        gu_dev = _device_bank(tuple(gu_raw.shape), gu_info.ggml_type, config.hidden_size, torch.uint8, device)
+        gu_dev.copy_(gu_raw)
+        dn_dev = _device_bank(tuple(dn_raw.shape), dn_info.ggml_type, i_loc, torch.uint8, device)
+        dn_dev.copy_(dn_raw)
+        yield f"mtp.{mlp}.experts.gate_up_proj", gu_dev
+        yield f"mtp.{mlp}.experts.down_proj", dn_dev
+    else:
+        yield f"mtp.{mlp}.experts.gate_up_proj", gu_raw
+        yield f"mtp.{mlp}.experts.down_proj", dn_raw
+
+
 def iter_external_mtp_weights(
     mtp_path: str, device, config, tp=None
 ) -> Iterator[tuple[str, "torch.Tensor"]]:
     """Yield the draft head's ``mtp.*`` tensors from a standalone artifact.
 
-    `mtp_path` is either the artifact directory (all ``*.safetensors`` inside) or a
-    single ``.safetensors`` shard. The artifact carries the family config.json (for
-    the geometry fingerprint) next to the weights — keys either ``mtp.``-prefixed (a
-    full-checkpoint export) or unprefixed (a draft-only export; they are
-    prefixed here). Each tensor is TP-sharded with the same key rules the
-    in-checkpoint draft would go through."""
+    `mtp_path` is either the artifact directory (all ``*.safetensors`` inside), a
+    single ``.safetensors`` shard, or a Strata ``.gguf`` MTP pack. Each tensor is
+    TP-sharded with the same key rules the in-checkpoint draft would go through."""
     import glob
     import os
+
+    from freetoken.distributed import try_get_tp_info
+    from freetoken.models.gguf.reader import is_gguf_path
+
+    tp = tp or try_get_tp_info()
+    if is_gguf_path(mtp_path):
+        yield from _iter_external_mtp_gguf_weights(mtp_path, device, config, tp)
+        return
 
     import safetensors.torch
 
@@ -1158,9 +1244,6 @@ def iter_external_mtp_weights(
         raise ValueError(f"MTP-Artefakt nicht gefunden: {mtp_path}")
     if not shards:
         raise ValueError(f"MTP-Artefakt {mtp_path} enthaelt keine safetensors-Dateien")
-    from freetoken.distributed import try_get_tp_info
-
-    tp = tp or try_get_tp_info()
 
     # Draft-only exports store the projections UNFUSED (q/k/v separate, HC
     # down+inject separate, shared-expert gate/up separate) and the routed

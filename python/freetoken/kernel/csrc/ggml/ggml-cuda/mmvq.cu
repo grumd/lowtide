@@ -642,13 +642,17 @@ static __global__ void mul_mat_vec_q(
     uint32_t sample_dst;
 
     ggml_cuda_pdl_sync();
+    // FreeToken: skip empty miss pass in overlapped decode without host sync
+    if (ids && fusion.active_count != nullptr && fusion.active_count[0] == 0) {
+        return;
+    }
     channel_x  = shared_expert ? 0 : ncols_dst == 1 && ids ? ids[channel_dst] : fastdiv(channel_dst, channel_ratio);
     channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     sample_dst = blockIdx.z;
 
-    // FreeToken: a negative id is an inactive route (hybrid decode): zero rows, no expert read
+    // FreeToken: a negative id is an inactive route (hybrid decode): zero rows (unless preserve_inactive), no expert read
     if (ncols_dst == 1 && ids && !shared_expert && int32_t(channel_x) < 0) {
-        if (threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block &&
+        if (!fusion.preserve_inactive && threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block &&
             (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < stride_col_dst)) {
             dst[sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0 + threadIdx.x] = ggml_cuda_cast<dst_t>(0.0f);
         }
@@ -932,12 +936,16 @@ static __global__ void mul_mat_vec_q_moe(
     }
 
     ggml_cuda_pdl_sync();
+    // FreeToken: skip empty miss pass in overlapped decode without host sync
+    if (fusion.active_count != nullptr && fusion.active_count[0] == 0) {
+        return;
+    }
     const uint32_t channel_x = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
 
-    // FreeToken: a negative id is an inactive route (hybrid decode): zero rows, no expert read
+    // FreeToken: a negative id is an inactive route (hybrid decode): zero rows (unless preserve_inactive), no expert read
     if (!shared_expert && int32_t(channel_x) < 0) {
-        if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
+        if (!fusion.preserve_inactive && threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
             dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = ggml_cuda_cast<dst_t>(0.0f);
         }
         return;
@@ -1541,6 +1549,8 @@ void ggml_cuda_mul_mat_vec_q(
         }
         fusion_local.glu_op = fusion->glu_op;
         fusion_local.glu_limit = fusion->glu_limit;
+        fusion_local.active_count = fusion->active_count;
+        fusion_local.preserve_inactive = fusion->preserve_inactive;
     }
 
     // If src0 is a temporary compute buffer, clear any potential padding.
@@ -1565,11 +1575,11 @@ void ggml_cuda_mul_mat_vec_q(
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
         if (src1->type == GGML_TYPE_BF16) {
-            quantize_row_q8_1_cuda((const nv_bfloat16 *) src1->data, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+            quantize_row_q8_1_cuda((const nv_bfloat16 *) src1->data, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream, fusion_local.active_count);
         } else if (src1->type == GGML_TYPE_F16) {
-            quantize_row_q8_1_cuda((const half *) src1->data, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+            quantize_row_q8_1_cuda((const half *) src1->data, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream, fusion_local.active_count);
         } else {
-            quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+            quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream, fusion_local.active_count);
         }
     }
 

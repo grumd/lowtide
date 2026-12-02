@@ -1581,6 +1581,9 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * shared_up = nullptr;
     const ggml_tensor * shared_gate = nullptr;
     ggml_tensor * shared_dst = nullptr;
+    // FreeToken: in-place miss pass in overlapped decode (skip empty pass; preserve hit rows on -1 ids)
+    const int64_t * active_count = nullptr;
+    bool preserve_inactive = false;
 };
 struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
@@ -1597,6 +1600,8 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * shared_gate = nullptr;
     float * shared_dst = nullptr;
     uint32_t shared_stride_col_dst = 0;
+    const int64_t * active_count = nullptr;
+    bool preserve_inactive = false;
 };
 
 struct ggml_cuda_kernel_launch_params {

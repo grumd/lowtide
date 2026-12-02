@@ -210,3 +210,49 @@ def plan_elastic_geometry(
     cap_pages = (budget_bytes - floor_slots * per_expert_bytes) // cache_per_page
     assert cap_pages >= min_pages
     return int(cap_slots), int(cap_pages)
+
+
+def plan_multi_pool_elastic_geometry(
+    *,
+    budget_bytes: int,
+    pool_specs: list[tuple[int, int, int, int]],
+    cache_per_page: int,
+    min_pages: int,
+    floor_slots_total: int,
+    stage_bytes: int = 0,
+    lendable_bytes: int = 0,
+) -> tuple[list[int], list[int], int]:
+    """Per-pool ``(pool_floors, pool_caps, cap_pages)`` for multi-pool elastic VRAM.
+
+    ``pool_specs`` is ``[(num_layers, max_slots, slot_bytes, decode_min_slots), ...]``.
+    ``stage_bytes`` is the on-demand prefill staging reservation (0 when staging aliases pool 0).
+    """
+    floors = [min(max_s, min_s) for _, max_s, _, min_s in pool_specs]
+    max_total = sum(max_s for _, max_s, _, _ in pool_specs)
+    target_floor = min(max_total, max(sum(floors), floor_slots_total))
+    while sum(floors) < target_floor:
+        open_ = [p for p, (_, max_s, _, _) in enumerate(pool_specs) if floors[p] < max_s]
+        if not open_:
+            break
+        p = min(open_, key=lambda j: (floors[j] / max(1, pool_specs[j][0]), j))
+        floors[p] += 1
+
+    floor_bytes = sum(f * sb for f, (_, _, sb, _) in zip(floors, pool_specs))
+    need_min = floor_bytes + stage_bytes + min_pages * cache_per_page
+    if need_min > budget_bytes:
+        raise ValueError(
+            f"elastic VRAM budget {budget_bytes / 2**30:.2f} GiB cannot hold "
+            f"{sum(floors)} floor expert slots ({floor_bytes / 2**30:.2f} GiB)"
+            + (f" + {stage_bytes / 2**30:.2f} GiB prefill staging" if stage_bytes else "")
+            + f" + {min_pages} KV pages"
+        )
+
+    avail = budget_bytes + lendable_bytes - min_pages * cache_per_page - stage_bytes
+    caps = []
+    for p, (_, max_s, sb, _) in enumerate(pool_specs):
+        other_floors = floor_bytes - floors[p] * sb
+        cap = min(max_s, max(floors[p], (avail - other_floors) // sb))
+        caps.append(int(cap))
+    cap_pages = (budget_bytes - floor_bytes - stage_bytes) // cache_per_page
+    assert cap_pages >= min_pages
+    return floors, caps, int(cap_pages)

@@ -321,13 +321,32 @@ class HostPool:
     free exactly its pages, and pinning untouched hugepage memory took 8.7 ms per cell against
     0.1 ms."""
 
-    def __init__(self, num_layers: int, layer_shape: tuple[int, ...], dtype: torch.dtype):
+    def __init__(self, num_layers: int, layer_shape: tuple[int, ...], dtype: torch.dtype, *, pad_to_page: bool = False):
         rows = layer_shape[0]
-        self.bank = HostBank((num_layers * rows, *layer_shape[1:]), dtype, backing="mmap", hugepages=False)
-        self.tensor = self.bank.tensor
+        elsize = torch.empty((), dtype=dtype).element_size()
+        self.row_bytes = math.prod(layer_shape[1:]) * elsize
+        if pad_to_page and self.row_bytes >= _BLK and self.row_bytes % _BLK != 0:
+            # Pad each cell to a 4 KiB page boundary so madvise(MADV_DONTNEED) can free every cell
+            self.cell_stride = -(-self.row_bytes // _BLK) * _BLK
+            assert self.cell_stride % elsize == 0, (self.cell_stride, elsize)
+            self.bank = HostBank((num_layers * rows, self.cell_stride), torch.uint8, backing="mmap", hugepages=False)
+            inner_strides = []
+            s = 1
+            for d in reversed(layer_shape[1:]):
+                inner_strides.append(s)
+                s *= d
+            inner_strides.reverse()
+            self.tensor = self.bank.tensor.view(dtype).as_strided(
+                (num_layers * rows, *layer_shape[1:]),
+                (self.cell_stride // elsize, *inner_strides),
+            )
+            self.releasable = True
+        else:
+            self.cell_stride = self.row_bytes
+            self.bank = HostBank((num_layers * rows, *layer_shape[1:]), dtype, backing="mmap", hugepages=False)
+            self.tensor = self.bank.tensor
+            self.releasable = self.row_bytes % _BLK == 0
         self.num_cells = num_layers * rows
-        self.row_bytes = self.tensor[0].numel() * self.tensor.element_size()
-        self.releasable = self.row_bytes % _BLK == 0
         self.layers = [_PoolLayer(self, i, rows) for i in range(num_layers)]
 
     def _register(self, addr: int, nbytes: int) -> None:
@@ -341,30 +360,30 @@ class HostPool:
     def pin_cells(self, first: int, count: int) -> None:
         """cudaHostRegister filled cells ``[first, first + count)``: one by one, or as one range
         when this bank's cells cannot be released (a layer's worth is whole pages either way)."""
-        base = self.bank.addr + first * self.row_bytes
+        base = self.bank.addr + first * self.cell_stride
         if not self.releasable:
-            self._register(base, count * self.row_bytes)
+            self._register(base, count * self.cell_stride)
             return
         for cell in range(count):
-            self._register(base + cell * self.row_bytes, self.row_bytes)
+            self._register(base + cell * self.cell_stride, self.cell_stride)
 
     def release(self, cells) -> int:
         """Unpin these cells and give their RAM back; returns the bytes freed. Their rows must
         not be read or written until ``commit``."""
         if not self.releasable:
             return 0
-        release_ranges(self.bank._buf, self.bank.addr, [(cell * self.row_bytes, self.row_bytes) for cell in cells])
-        return len(cells) * self.row_bytes
+        release_ranges(self.bank._buf, self.bank.addr, [(cell * self.cell_stride, self.cell_stride) for cell in cells])
+        return len(cells) * self.cell_stride
 
     def commit(self, cells) -> None:
         """Back released cells with RAM again and pin them (their contents are undefined)."""
         if not self.releasable:
             return
-        row = self.row_bytes
+        stride = self.cell_stride
         try:
-            commit_ranges(self.bank.addr, [(cell * row, row) for cell in cells])
+            commit_ranges(self.bank.addr, [(cell * stride, stride) for cell in cells])
         except RuntimeError as exc:
-            raise PinFailed(f"cudaHostRegister failed for {row >> 10} KiB of an expert pool") from exc
+            raise PinFailed(f"cudaHostRegister failed for {stride >> 10} KiB of an expert pool") from exc
 
 
 def commit_ranges(base: int, ranges) -> None:
@@ -418,7 +437,7 @@ class _PoolLayer:
     def __init__(self, pool: "HostPool", index: int, rows: int):
         self._pool, self._first = pool, index * rows
         self.tensor = pool.tensor[index * rows : (index + 1) * rows]
-        self.nbytes = self.tensor.numel() * self.tensor.element_size()
+        self.nbytes = rows * pool.cell_stride
         self._view = pool.bank.memoryview()[index * self.nbytes : (index + 1) * self.nbytes]
 
     def memoryview(self) -> memoryview:

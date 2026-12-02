@@ -1684,8 +1684,9 @@ extern DECL_MMQ_CASE_W4A4(GGML_TYPE_NVFP4);
 // -------------------------------------------------------------------------------------------------------------------------
 
 // FreeToken: under ids, ncols_max > 0 bounds the tokens any one expert gets and sizes the tile grid; otherwise the grid is flat, see ggml_cuda_launch_mm_ids_helper
+// active_experts > 0 bounds distinct slots active in ids (e.g. a layer's E inside a larger slot pool) for J_best and flat-grid sizing.
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        int64_t ncols_max = -1, bool inactive_ids = false);
+        int64_t ncols_max = -1, bool inactive_ids = false, int64_t active_experts = 0);
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);

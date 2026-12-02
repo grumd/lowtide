@@ -176,7 +176,7 @@ def _ggml_cpu_targets() -> tuple[list, list, dict[str, list[str]]]:
         defines = [define + m for m in macros]
         libraries += [
             (f"freetoken_ggml_cpu_{variant}", {
-                "sources": [f"{GGML_DIR}/ggml-cpu/quants.c", f"{GGML_DIR}/ggml-cpu/arch/x86/quants.c", f"{GGML_DIR}/freetoken/cpu_kernels.c"],
+                "sources": [f"{GGML_DIR}/ggml-cpu/quants.c", f"{GGML_DIR}/ggml-cpu/arch/x86/quants.c", f"{GGML_DIR}/freetoken/avx512_quants.c", f"{GGML_DIR}/freetoken/cpu_kernels.c"],
                 "cflags": [*cflags, *flags, *defines, c_std],
                 **build,
             }),

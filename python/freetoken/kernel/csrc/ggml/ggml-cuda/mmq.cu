@@ -136,7 +136,7 @@ static ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_tensor * src0, const ggm
 
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        int64_t ncols_max, bool inactive_ids) {
+        int64_t ncols_max, bool inactive_ids, int64_t active_experts) {
     // FreeToken: bf16 and fp16 activations are quantized directly, except for the native fp4 paths; dst is fp32, bf16 or fp16
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 || src1->type == GGML_TYPE_F16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16 || dst->type  == GGML_TYPE_F16);
@@ -194,6 +194,8 @@ void ggml_cuda_mul_mat_q(
     const size_t y_block_size       = use_native_fp4 ? sizeof(block_fp4_mmq) : sizeof(block_q8_1_mmq);
     const size_t y_values_per_block = use_native_fp4 ? QK_FP4_MMQ            : QK8_1_MMQ;
 
+    const int64_t eff_experts = (active_experts > 0 && active_experts < ne02) ? active_experts : ne02;
+
     int J_best        = 0;
     int nthreads_best = 0;
     {
@@ -201,12 +203,12 @@ void ggml_cuda_mul_mat_q(
         if (ids) {
             const int64_t n_expert_used = ids->ne[0];
             // a flat grid runs only the tiles that hold tokens, so it sizes them for the average expert
-            ncols_opt = ncols_max > 0 ? ncols_max : (ne12*n_expert_used + ne02 - 1) / ne02;
+            ncols_opt = ncols_max > 0 ? ncols_max : (ne12*n_expert_used + eff_experts - 1) / eff_experts;
 
-            // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
+            // Each expert only sees ne12*n_expert_used/eff_experts tokens on average.
             // On RDNA3 and RDNA4 it is faster to pick the tile size against this value instead of ne12.
             if (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) {
-                ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
+                ncols_opt = (ne12*n_expert_used + eff_experts - 1) / eff_experts;
             }
         }
 
@@ -315,7 +317,7 @@ void ggml_cuda_mul_mat_q(
     int jt_none  = 0;
     if (ncols_max <= 0) {
         jt_none  = (ne_get_rows + J_best - 1) / J_best;
-        ntx_flat = jt_none + std::min<int64_t>(ne02, ne_get_rows);
+        ntx_flat = jt_none + std::min<int64_t>(eff_experts, ne_get_rows);
         tile_map.alloc(ntx_flat);
     }
 

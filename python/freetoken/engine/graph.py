@@ -247,8 +247,10 @@ class GraphRunner:
             self.buffer.set_batch(batch)
             if self.linear_backend is not None:
                 self.linear_backend.prepare_for_capture(batch)
+            flag = "verify_cpu_on" if self.phase == "verify" else "cpu_decode_on"
             if len(variants) > 1:
-                was, cache.cpu_decode_on = cache.cpu_decode_on, on
+                was = getattr(cache, flag)
+                setattr(cache, flag, on)
             with get_global_ctx().forward_batch(batch, **self.ctx_override):
                 self._store_output(bs, self.forward())
                 # Keep the offload cache warmed for capture. Resetting here forces
@@ -258,7 +260,7 @@ class GraphRunner:
                 _upload_graph(graph, self.stream)
                 self._reset_moe_offload_cache()
             if len(variants) > 1:
-                cache.cpu_decode_on = was
+                setattr(cache, flag, was)
             if pool is None:
                 pool = graph.pool()  # reuse cuda graph handle to reduce memory
             self.graph_map[bs, on] = graph
@@ -298,7 +300,8 @@ class GraphRunner:
         return t[: batch.size] if t is not None else None
 
     def _variant(self) -> bool:
-        return getattr(self.moe_offload_cache, "cpu_decode_on", True)
+        flag = "verify_cpu_on" if self.phase == "verify" else "cpu_decode_on"
+        return getattr(self.moe_offload_cache, flag, True)
 
     def captured(self, bs: int) -> bool:
         return (bs, self._variant()) in self.graph_map

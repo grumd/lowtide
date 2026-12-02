@@ -172,6 +172,40 @@ def bank_layouts(sources: dict[str, list[torch.Tensor]], layer_tags: list | None
 
 
 @dataclass
+class _PoolHostCells:
+    """Per-slot-pool host-cell state for ``--moe-vram-only``."""
+
+    pool_id: int
+    layers: list[int]
+    local_layer: dict[int, int]
+    total: int
+    vram_only_first: int
+    vram_only_end: int
+    host_pools: dict
+    _cell_bytes: int
+    host_row: torch.Tensor
+    cell_free: torch.Tensor
+    vram_only_owner: torch.Tensor
+    vram_only_span: torch.Tensor
+    spare_cells: torch.Tensor
+    xfer_counts: torch.Tensor
+    pool_ptrs: torch.Tensor
+    pool_ptrs_host: list[int]
+    host_strides: torch.Tensor
+    host_strides_host: list[int]
+    _cell_out: object
+    _trough: int
+    _troughs: deque
+    slot_age: torch.Tensor
+    _ids_at_idle: torch.Tensor
+    _step_at_idle: int
+    _spared: deque
+    _spare_target: int
+    _counts_at_idle: list[int]
+    _idle_pending: bool
+
+
+@dataclass
 class OffloadMoeCache:
     num_layers: int
     num_experts: int
@@ -243,13 +277,14 @@ class OffloadMoeCache:
     # cache (a CUDA-VMM tensor sized for cache_size with only the active prefix backed), and
     # slots >= ``active_slots`` are fenced off. None keeps plain torch.empty banks, all active.
     bank_alloc: object | None = None
-    active_slots: int | None = None
+    active_slots: int | list[int] | None = None
     # Per-layer kernel layouts for experts of several formats (replaces ``layout``). The banks are the union of their roles;
     # a layer whose kernel reads no such role carries a zero-byte [num_experts, 0] uint8 placeholder (see placeholder_bank).
     layer_layouts: list[dict] | None = None
     # Each layer belongs to one pool: a contiguous slot range with its own LRU scope; pool p owns slots [sum(pool_sizes[:p]), +pool_sizes[p]). Slot ids in slot_for_id are local to the pool. None = one pool for all layers.
     pool_of_layer: list[int] | None = None
     pool_sizes: list[int] | None = None
+    expert_parallel: bool = False
 
     def __post_init__(self) -> None:
         policy_ids = {"lru": 0}
@@ -311,12 +346,21 @@ class OffloadMoeCache:
             device=self.device,
         )
         self.usage = torch.zeros((self.cache_size,), dtype=torch.int64, device=self.device)
-        if self.active_slots is None:
-            self.active_slots = self.cache_size
-        assert self.num_experts <= self.active_slots <= self.cache_size, (
-            f"active_slots {self.active_slots} outside [{self.num_experts}, {self.cache_size}]"
-        )
-        self._apply_fence()
+        self._per_pool_banks = False
+        self._per_pool_tensors: list[tuple[torch.Tensor, ...]] = []
+        self._stage_banks: list[torch.Tensor] = []
+        init_active = self.active_slots
+        if init_active is None:
+            self.pool_active_slots = list(self.pool_sizes)
+        elif isinstance(init_active, int):
+            assert len(self.pool_sizes) == 1, "multi-pool cache needs per-pool active_slots"
+            self.pool_active_slots = [init_active]
+        else:
+            self.pool_active_slots = list(init_active)
+            assert len(self.pool_active_slots) == len(self.pool_sizes)
+        for p, (act_p, cap_p) in enumerate(zip(self.pool_active_slots, self.pool_sizes)):
+            assert 0 < act_p <= cap_p, f"pool {p} active_slots {act_p} outside (0, {cap_p}]"
+        self.active_slots = sum(self.pool_active_slots)
         self.step = torch.zeros((), dtype=torch.int64, device=self.device)
         self.active_mask = torch.zeros((self.num_experts,), dtype=torch.int32, device=self.device)
         # lru_ensure validates these against plan = min(batch * top_k, cache_size), so num_experts elements would under-size them
@@ -457,14 +501,22 @@ class OffloadMoeCache:
         self.xfer_rows: torch.Tensor | None = None
         self.xfer_write_back: torch.Tensor | None = None
         self._pool_ptrs: torch.Tensor | None = None
+        self._pool_host_cells: list[_PoolHostCells] = []
         self._slice_pools()
+        self._apply_fence()
+
+    def _host_cells(self, layer_id: int) -> "_PoolHostCells":
+        return self._pool_host_cells[self.pool_of_layer[layer_id]]
+
+    def _elastic_vram(self):
+        return getattr(self, "_elastic", None) or getattr(self.bank_alloc, "__self__", None)
 
     def _pool_layout(self, pool: int) -> int:
         return self.layer_layout[self.pool_of_layer.index(pool)]
 
     def _bank_rows(self, k: int, layout: int, offset: int, nrows: int) -> torch.Tensor:
         """``nrows`` rows of bank ``k`` in ``layout``, starting ``offset`` bytes into the bank cache."""
-        cache = self.banks[k][1]
+        cache = self._stage_banks[k] if self._per_pool_banks else self.banks[k][1]
         row = self._row_bytes[layout][k]
         if not self._raw_banks:
             first = offset // row
@@ -479,6 +531,10 @@ class OffloadMoeCache:
         return slots + max(pads[k] for pads in self._pad_bytes)
 
     def _stage_fits(self, buffers: int) -> bool:
+        if self._per_pool_banks:
+            return len(self._stage_banks) == len(self.banks) and all(
+                s.numel() * s.element_size() >= buffers * sb for s, sb in zip(self._stage_banks, self._stage_bytes)
+            )
         return all(c.numel() * c.element_size() >= buffers * s for (_, c), s in zip(self.banks, self._stage_bytes))
 
     def _slice_pools(self) -> None:
@@ -501,41 +557,48 @@ class OffloadMoeCache:
             stage = self._stage_bytes
         else:
             rows, pads, stage = [[1] * len(spans)], [[0] * len(spans)], [E]
-        offsets = []
-        for row, pad in zip(rows, pads):
-            offsets.append([0])
-            for s, r, d in zip(self.pool_sizes[:-1], row, pad):
-                offsets[-1].append(offsets[-1][-1] + s * r + d)
-        self._pool_offsets = offsets
-        # local slots below this index overlap the prefill staging area in some bank; a pool's zero-byte rows (a role its kernel does not read) overlap nothing
-        self._pool_stable_from = [
-            max((min(max(-(-(2 * stage[k] - offsets[k][p]) // rows[k][p]), 0), s) for k in range(len(rows)) if rows[k][p]), default=0)
-            for p, s in enumerate(self.pool_sizes)
-        ]
-        self._inval = []
-        for b in range(2):
-            mask = torch.zeros(self.cache_size, dtype=torch.bool)
-            for k in range(len(rows)):
-                lo, hi = b * stage[k], (b + 1) * stage[k]
-                for p, (base, s) in enumerate(spans):
-                    if not rows[k][p]:
-                        continue
-                    first = max((lo - offsets[k][p]) // rows[k][p], 0)
-                    end = min(-(-(hi - offsets[k][p]) // rows[k][p]), s)
-                    mask[base + first : base + max(first, end)] = True
-            idx = mask.nonzero().flatten()
-            if idx.numel() == 0 or int(idx[-1] - idx[0]) + 1 == idx.numel():
-                self._inval.append(slice(int(idx[0]), int(idx[-1]) + 1) if idx.numel() else slice(0, 0))
-            else:
-                self._inval.append(idx.to(self.device))
-        self._stage_dirty = [False, False]
-        if not self.banks:
-            self._pool_bank_views, self._stage_views, self._stage_tails = [], [], []
-            return
-        self._pool_bank_views = [
-            tuple(self._bank_rows(k, self._pool_layout(p), offsets[k][p], s) for k in range(len(self.banks)))
-            for p, s in enumerate(self.pool_sizes)
-        ]
+        if self._per_pool_banks:
+            self._pool_offsets = [[0] * len(spans) for _ in self.banks]
+            self._pool_stable_from = [0] * len(spans)
+            self._inval = [slice(0, 0), slice(0, 0)]
+            self._stage_dirty = [False, False]
+            self._pool_bank_views = list(self._per_pool_tensors)
+        else:
+            offsets = []
+            for row, pad in zip(rows, pads):
+                offsets.append([0])
+                for s, r, d in zip(self.pool_sizes[:-1], row, pad):
+                    offsets[-1].append(offsets[-1][-1] + s * r + d)
+            self._pool_offsets = offsets
+            # local slots below this index overlap the prefill staging area in some bank; a pool's zero-byte rows (a role its kernel does not read) overlap nothing
+            self._pool_stable_from = [
+                max((min(max(-(-(2 * stage[k] - offsets[k][p]) // rows[k][p]), 0), s) for k in range(len(rows)) if rows[k][p]), default=0)
+                for p, s in enumerate(self.pool_sizes)
+            ]
+            self._inval = []
+            for b in range(2):
+                mask = torch.zeros(self.cache_size, dtype=torch.bool)
+                for k in range(len(rows)):
+                    lo, hi = b * stage[k], (b + 1) * stage[k]
+                    for p, (base, s) in enumerate(spans):
+                        if not rows[k][p]:
+                            continue
+                        first = max((lo - offsets[k][p]) // rows[k][p], 0)
+                        end = min(-(-(hi - offsets[k][p]) // rows[k][p]), s)
+                        mask[base + first : base + max(first, end)] = True
+                idx = mask.nonzero().flatten()
+                if idx.numel() == 0 or int(idx[-1] - idx[0]) + 1 == idx.numel():
+                    self._inval.append(slice(int(idx[0]), int(idx[-1]) + 1) if idx.numel() else slice(0, 0))
+                else:
+                    self._inval.append(idx.to(self.device))
+            self._stage_dirty = [False, False]
+            if not self.banks:
+                self._pool_bank_views, self._stage_views, self._stage_tails = [], [], []
+                return
+            self._pool_bank_views = [
+                tuple(self._bank_rows(k, self._pool_layout(p), offsets[k][p], s) for k in range(len(self.banks)))
+                for p, s in enumerate(self.pool_sizes)
+            ]
         self._stage_views = [
             [
                 tuple(self._bank_rows(k, g, b * stage[k], E) for k in range(len(self.banks))) if self._stage_fits(b + 1) else None
@@ -543,8 +606,9 @@ class OffloadMoeCache:
             ]
             for g in range(len(self.layouts))
         ]
+        stage_bufs = self._stage_banks if self._per_pool_banks else [c for _, c in self.banks]
         self._stage_tails = [
-            [[self.banks[k][1][b * stage[k] + E * row[k] :][: pad[k]] for k in range(len(self.banks)) if pad[k] and self._stage_fits(b + 1)] for b in range(2)]
+            [[stage_bufs[k][b * stage[k] + E * row[k] :][: pad[k]] for k in range(len(self.banks)) if pad[k] and self._stage_fits(b + 1)] for b in range(2)]
             for row, pad in zip(self._row_bytes, self._pad_bytes)
         ]
 
@@ -624,7 +688,7 @@ class OffloadMoeCache:
             per_layer = sources[name]
             assert len(per_layer) == self.num_layers, (name, len(per_layer))
             for layer_id, source in enumerate(per_layer):
-                assert source.is_contiguous(), f"bank {name!r} layer {layer_id} must be contiguous"
+                assert source.ndim <= 1 or source[0].is_contiguous(), f"bank {name!r} layer {layer_id} rows must be contiguous"
                 assert source.size(0) == self.num_experts, (name, layer_id, source.shape)
                 spec = self.layout[name] if self.layout is not None else None
                 if self.layer_layouts is not None:
@@ -673,17 +737,41 @@ class OffloadMoeCache:
             self._init_prefill_overlap_buffers()
 
     def _alloc_banks(self) -> None:
-        if self.bank_alloc is not None and (self._raw_banks or len(self.pool_sizes) > 1):
-            raise ValueError("elastic VRAM needs one slot pool of one expert layout; pass --no-elastic-kv")
-        for k, name in enumerate(self.bank_schema):
-            if self.bank_alloc is not None:
-                dtype, shape = self.layouts[0][k]
-                self.bank_caches[name] = self.bank_alloc(name, (self.cache_size, *shape), dtype)
-            elif self._raw_banks:
-                self.bank_caches[name] = torch.zeros(self._bank_bytes(k, self.pool_sizes), dtype=torch.uint8, device=self.device)
-            else:
-                dtype, shape = self.layouts[0][k]
-                self.bank_caches[name] = torch.zeros((self.cache_size, *shape), dtype=dtype, device=self.device)
+        self._per_pool_banks = self.bank_alloc is not None and (self._raw_banks or len(self.pool_sizes) > 1)
+        if self._per_pool_banks:
+            el = self._elastic_vram()
+            assert el is not None, "multi-pool or padded elastic VRAM requires ElasticVram"
+            self._per_pool_tensors = []
+            for p, cap_p in enumerate(self.pool_sizes):
+                g = self._pool_layout(p)
+                views_p = []
+                for k, name in enumerate(self.bank_schema):
+                    dtype, shape = self.layouts[g][k]
+                    if self._row_bytes[g][k] == 0:
+                        views_p.append(torch.empty((cap_p, *shape), dtype=dtype, device=self.device))
+                    else:
+                        views_p.append(
+                            el.bank_pool(p, f"{name}_p{p}", (cap_p, *shape), dtype, tail_bytes=self._pad_bytes[g][k])
+                        )
+                self._per_pool_tensors.append(tuple(views_p))
+            max_bufs = 2 if self.prefill_overlap else 1
+            self._stage_banks = [
+                el.stage_bank(f"{name}_stage", self._stage_bytes[k], max_bufs)
+                if self._stage_bytes[k] > 0 else torch.empty(0, dtype=torch.uint8, device=self.device)
+                for k, name in enumerate(self.bank_schema)
+            ]
+            for k, name in enumerate(self.bank_schema):
+                self.bank_caches[name] = self._stage_banks[k]
+        else:
+            for k, name in enumerate(self.bank_schema):
+                if self.bank_alloc is not None:
+                    dtype, shape = self.layouts[0][k]
+                    self.bank_caches[name] = self.bank_alloc(name, (self.cache_size, *shape), dtype)
+                elif self._raw_banks:
+                    self.bank_caches[name] = torch.zeros(self._bank_bytes(k, self.pool_sizes), dtype=torch.uint8, device=self.device)
+                else:
+                    dtype, shape = self.layouts[0][k]
+                    self.bank_caches[name] = torch.zeros((self.cache_size, *shape), dtype=dtype, device=self.device)
         self.banks = [(self.bank_sources[n], self.bank_caches[n]) for n in self.bank_schema]
 
     def _build_copy_plan(self) -> None:
@@ -722,9 +810,13 @@ class OffloadMoeCache:
         from freetoken.kernel.pinned import device_ptr
 
         aligned = [self._stage_bytes] + self._row_bytes + self._pool_offsets
-        if any(n % 16 for ns in aligned for n in ns) or any(c.data_ptr() % 16 for _, c in self.banks):
+        if any(n % 16 for ns in aligned for n in ns) or any(c.data_ptr() % 16 for _, c in self.banks if c.numel() > 0):
             return  # leave fused disabled; copy_missing uses the per-bank path
-        dst_ptrs = [cache.data_ptr() for _, cache in self.banks]
+        if self._per_pool_banks and any(
+            v.data_ptr() % 16 for pv in self._pool_bank_views for v in pv if v.numel() > 0
+        ):
+            return
+        dst_ptrs = [c.data_ptr() for _, c in self.banks]
         layer_src_ptrs = [[] for _ in range(self.num_layers)]
         for per_layer, _ in self.banks:
             for layer_id, source in enumerate(per_layer):
@@ -748,11 +840,17 @@ class OffloadMoeCache:
             return torch.tensor(values, dtype=torch.int64, device=self.device)
 
         self._copy_dst_ptrs = ptrs(dst_ptrs)
-        self._copy_dst_ptrs_pool = [
-            self._copy_dst_ptrs if all(o[p] == 0 for o in self._pool_offsets)
-            else ptrs([d + o[p] for d, o in zip(dst_ptrs, self._pool_offsets)])
-            for p in range(len(self.pool_sizes))
-        ]
+        if self._per_pool_banks:
+            self._copy_dst_ptrs_pool = [
+                ptrs([v.data_ptr() for v in self._pool_bank_views[p]])
+                for p in range(len(self.pool_sizes))
+            ]
+        else:
+            self._copy_dst_ptrs_pool = [
+                self._copy_dst_ptrs if all(o[p] == 0 for o in self._pool_offsets)
+                else ptrs([d + o[p] for d, o in zip(dst_ptrs, self._pool_offsets)])
+                for p in range(len(self.pool_sizes))
+            ]
         self._copy_src_ptrs = [ptrs(values) for values in layer_src_ptrs]
         self._copy_feat_bytes = [ptrs(rows) for rows in self._row_bytes]
         self._copy_dst_ptrs_host = dst_ptrs
@@ -768,70 +866,66 @@ class OffloadMoeCache:
             )
         for p in range(len(self.pool_sizes)):
             ids = self._gather_bank_ids[self._pool_layout(p)]
-            self._gather_pool_ptrs.append(ptrs([dst_ptrs[k] + self._pool_offsets[k][p] for k in ids]) if ids else None)
+            if self._per_pool_banks:
+                self._gather_pool_ptrs.append(
+                    ptrs([self._pool_bank_views[p][k].data_ptr() for k in ids]) if ids else None
+                )
+            else:
+                self._gather_pool_ptrs.append(
+                    ptrs([dst_ptrs[k] + self._pool_offsets[k][p] for k in ids]) if ids else None
+                )
         self._copy_blocks_per_bank = default_blocks_per_bank(self.device)
         self._copy_fused_ok = True
 
     @property
     def pooled(self) -> bool:
         """Whether an expert cached in VRAM gives up its host copy (``use_host_cells`` ran)."""
-        return self.host_row is not None
+        return bool(self._pool_host_cells)
 
     @property
     def vram_only(self) -> int:
         """Experts held in VRAM only right now (reads device memory)."""
-        return int((self.vram_only_owner >= 0).sum()) if self.pooled else 0
+        return sum(int((hc.vram_only_owner >= 0).sum()) for hc in self._pool_host_cells)
 
-    def use_host_cells(self, pools: dict, late=None, keep_free: int = 0, ranks: int = 1) -> None:
+    def _sync_single_pool_aliases(self, hc: "_PoolHostCells") -> None:
+        """Keep legacy single-pool attributes on ``self`` for existing callers/tests."""
+        self.host_pools = hc.host_pools
+        self._cell_bytes = hc._cell_bytes
+        self.host_row = hc.host_row
+        self.cell_free = hc.cell_free
+        self.vram_only_owner = hc.vram_only_owner
+        self.vram_only_span = hc.vram_only_span
+        self.vram_only_first = hc.vram_only_first
+        self.vram_only_end = hc.vram_only_end
+        self.spare_cells = hc.spare_cells
+        self.xfer_counts = hc.xfer_counts
+        self._pool_ptrs = hc.pool_ptrs
+        self._pool_ptrs_host = hc.pool_ptrs_host
+        self._cell_out = hc._cell_out
+        self._trough = hc._trough
+        self._troughs = hc._troughs
+        self.slot_age = hc.slot_age
+        self._ids_at_idle = hc._ids_at_idle
+        self._step_at_idle = hc._step_at_idle
+        self._spared = hc._spared
+        self._spare_target = hc._spare_target
+        self._counts_at_idle = hc._counts_at_idle
+        self._idle_pending = hc._idle_pending
+
+    def use_host_cells(self, pools: dict | list[dict], late=None, keep_free: int = 0, ranks: int = 1) -> None:
         """Stop keeping host copies of the experts cached in VRAM (``--moe-vram-only``).
 
-        ``pools[name]`` is the ``HostPool`` behind bank ``name``'s sources: every expert's row a
-        cell that pins and releases on its own, expert ``id`` in cell ``id`` to start with.
-        From here on an expert is either VRAM-only (cached, no host copy) or in one host cell
-        (``host_row``), cached or not, and the two populations trade cells:
-
-        * A cached expert that was used in each of the last ``SETTLED_AFTER`` cycles (the
-          requests between two idle points) gives its cell up (``settle_host_cells``), and the
-          cell is released. That is where the RAM is saved: the part of the cache that is in
-          steady use has no host copy.
-        * Everything else keeps its cell: what a prefill chunk fetched and nobody used since
-          (the next victims, ``demote_fetched``; a chunk recycles their slots layer after
-          layer), what decode fetched lately, and what sits in the cache unused. Evicting an expert that has a host copy costs
-          nothing, as without host cells.
-        * A fetch that evicts a VRAM-only expert writes it to a host cell in the same pass
-          (``_exchange``): to a spare cell while there are some, and then the newcomer keeps its
-          own cell, so the slot does not ask for another write when it is recycled; otherwise
-          into the newcomer's cell (a swap), which leaves the newcomer VRAM-only. The spare
-          cells are free pinned cells set aside at idle points: the cells the settling experts
-          just gave up first, so in a steady state no request and no idle point takes or
-          returns RAM.
-        * VRAM-only experts live in slots ``[vram_only_first, vram_only_end)``: above the
-          prefill double buffers, below what elastic VRAM took back lately. The slots above
-          the range, which a lend or a prefill workspace opens and retires every turn, keep
-          host copies like the buffers do. When the cache shrinks into the range, the
-          VRAM-only experts that lose their slot are stored to free cells, pinned again if
-          they were released (``shrink_active``).
-
-        The GPU side is unchanged: one LRU over every layer's experts, any size elastic VRAM
-        gives it. Before any forward.
-
-        ``late``: the layers the loader left unread (``checkpoint.ftw.LateLayers``), which
-        ``seed_vram_only`` reads on their way into VRAM. Until then their experts read the
-        cells of a loaded layer, so the forwards before seeding (graph capture, whose output
-        is discarded) touch only pinned memory.
-
-        ``keep_free``: bytes of host RAM the optional pins (spare cells) leave free, and below which
-        idle points shed host copies (``_shed``); ``ranks``: the processes (TP ranks) that pin the
-        same cells at the same points."""
+        Accepts either a single ``{role: HostPool}`` dict (one-pool models) or a list of per-pool
+        dicts (multi-pool / GGUF models)."""
         import numpy as np
 
         from freetoken.kernel.pinned import device_ptr
 
         assert self.banks and not self.pooled
-        total = self.num_layers * self.num_experts
+        pool_list = [pools] if isinstance(pools, dict) else list(pools)
         problem = None
-        if len(self.pool_sizes) > 1 or len(self.layouts) > 1 or self._raw_banks:
-            problem = "it needs one slot pool of one expert layout"
+        if len(pool_list) != len(self.pool_sizes):
+            problem = f"got {len(pool_list)} host pool groups for {len(self.pool_sizes)} slot pools"
         elif not (self.prefill_overlap and self.prefill_hit_d2d):
             problem = "it needs --moe-prefill-overlap and --moe-prefill-hit-d2d (a streamed layer takes its cached experts from the cache)"
         elif not self._copy_fused_ok or self.device.type != "cuda":
@@ -840,157 +934,232 @@ class OffloadMoeCache:
             problem = "it needs GPU decode with every expert layer pinned"
         if problem:
             raise ValueError(f"cannot drop the host copies of cached experts: {problem}")
-        ptrs = []
-        for name in self.bank_schema:
-            pool, per_layer = pools[name].tensor, self.bank_sources[name]
-            layer_bytes = per_layer[0].numel() * per_layer[0].element_size()
-            assert pool.shape[0] == total and pool.shape[1:] == per_layer[0].shape[1:], (name, pool.shape)
-            assert all(per_layer[i].data_ptr() == pool.data_ptr() + i * layer_bytes for i in range(self.num_layers)), name
-            # the cells pin one by one: they are one device range only where the device address
-            # is the host address
-            assert device_ptr(pool) == pool.data_ptr(), "host cells need host memory mapped at its own address"
-            ptrs.append(pool.data_ptr())
-        self.host_pools = {name: pools[name] for name in self.bank_schema}
-        self._cell_bytes = sum(p.row_bytes for p in self.host_pools.values() if p.releasable)
+
+        E = self.num_experts
         self.host_ram_keep_free, self.host_ram_ranks = keep_free, ranks
         self._pins_refused = self._cells_shed = 0
         self._copy_src_ptrs = None
         self._copy_src_ptrs_host = []
-        E = self.num_experts
-        self.host_row = torch.arange(total, dtype=torch.int32, device=self.device)
         self._late = late
-        if late is not None and late.layers:
-            stand_in = next(i for i in range(self.num_layers) if i not in set(late.layers))
-            for layer in late.layers:
-                self.host_row[layer * E : (layer + 1) * E] = self.host_row[stand_in * E : (stand_in + 1) * E]
-        self.cell_free = torch.zeros(total, dtype=torch.int32, device=self.device)
-        self.vram_only_owner = torch.full((self.cache_size,), -1, dtype=torch.int32, device=self.device)
-        # [first, end) of the slots that may hold VRAM-only experts, 1 while seeding, spare cells left
-        self.vram_only_span = torch.tensor([self.vram_only_first] * 2 + [0, 0], dtype=torch.int32, device=self.device)
-        self.spare_cells = torch.zeros(self.cache_size, dtype=torch.int32, device=self.device)
+        late_set = set(late.layers) if late is not None and late.layers else set()
+
+        self._pool_host_cells = []
+        for p, p_pools in enumerate(pool_list):
+            layers_p = [l for l, q in enumerate(self.pool_of_layer) if q == p]
+            local_layer = {l: i for i, l in enumerate(layers_p)}
+            total_p = len(layers_p) * E
+            ptrs: list[int] = []
+            strides: list[int] = []
+            active_pools: dict = {}
+            for name in self.bank_schema:
+                if name not in p_pools or p_pools[name] is None:
+                    ptrs.append(0)
+                    strides.append(0)
+                    continue
+                hp = p_pools[name]
+                pool_t = hp.tensor
+                per_layer = self.bank_sources[name]
+                assert pool_t.shape[0] == total_p and pool_t.shape[1:] == per_layer[layers_p[0]].shape[1:], (name, pool_t.shape)
+                cell_stride = getattr(hp, "cell_stride", hp.row_bytes)
+                assert all(
+                    per_layer[l].data_ptr() == pool_t.data_ptr() + idx * E * cell_stride
+                    for idx, l in enumerate(layers_p)
+                ), name
+                assert device_ptr(pool_t) == pool_t.data_ptr(), "host cells need host memory mapped at its own address"
+                ptrs.append(pool_t.data_ptr())
+                strides.append(cell_stride)
+                active_pools[name] = hp
+
+            first_p = 0 if self._per_pool_banks else self._pool_stable_from[p]
+            cap_p = self.pool_sizes[p]
+            act_p = self.pool_active_slots[p]
+            host_row = torch.arange(total_p, dtype=torch.int32, device=self.device)
+            if late_set:
+                stand_in = next(i for i in layers_p if i not in late_set)
+                si_loc = local_layer[stand_in]
+                for l in layers_p:
+                    if l in late_set:
+                        loc = local_layer[l]
+                        host_row[loc * E : (loc + 1) * E] = host_row[si_loc * E : (si_loc + 1) * E]
+            hc = _PoolHostCells(
+                pool_id=p,
+                layers=layers_p,
+                local_layer=local_layer,
+                total=total_p,
+                vram_only_first=first_p,
+                vram_only_end=first_p,
+                host_pools=active_pools,
+                _cell_bytes=sum(getattr(hp, "cell_stride", hp.row_bytes) for hp in active_pools.values() if hp.releasable),
+                host_row=host_row,
+                cell_free=torch.zeros(total_p, dtype=torch.int32, device=self.device),
+                vram_only_owner=torch.full((cap_p,), -1, dtype=torch.int32, device=self.device),
+                vram_only_span=torch.tensor([first_p, first_p, 0, 0], dtype=torch.int32, device=self.device),
+                spare_cells=torch.zeros(cap_p, dtype=torch.int32, device=self.device),
+                xfer_counts=torch.zeros(3, dtype=torch.int64, device=self.device),
+                pool_ptrs=torch.tensor(ptrs, dtype=torch.int64, device=self.device),
+                pool_ptrs_host=ptrs,
+                host_strides=torch.tensor(strides, dtype=torch.int64, device=self.device),
+                host_strides_host=strides,
+                _cell_out=np.zeros(total_p, dtype=bool),
+                _trough=act_p,
+                _troughs=deque(maxlen=8),
+                slot_age=torch.zeros(cap_p, dtype=torch.int32, device=self.device),
+                _ids_at_idle=torch.full((cap_p,), -1, dtype=torch.int32, device=self.device),
+                _step_at_idle=0,
+                _spared=deque(maxlen=8),
+                _spare_target=E,
+                _counts_at_idle=[0, 0, 0],
+                _idle_pending=False,
+            )
+            self._pool_host_cells.append(hc)
+
         self.xfer_rows = torch.zeros_like(self.evict_slots)
         self.xfer_store_rows = torch.zeros_like(self.evict_slots)
         self.xfer_write_back = torch.zeros_like(self.evict_slots)
-        # running totals: experts fetched, residents written back, and of those into spare cells
-        self.xfer_counts = torch.zeros(3, dtype=torch.int64, device=self.device)
-        self._pool_ptrs = torch.tensor(ptrs, dtype=torch.int64, device=self.device)
-        # a streamed layer's hits come out of the cache for every bank: the small ones can
-        # no longer ride along as one whole-layer host copy
-        all_banks = list(range(len(self.banks)))
-        self._gather_bank_ids = [all_banks]
-        self._gather_feat_bytes = [self._copy_feat_bytes[0]]
-        self._gather_stage_ptrs = [[
-            torch.tensor([cache.data_ptr() + b * self._stage_bytes[k] for k, (_, cache) in enumerate(self.banks)],
-                         dtype=torch.int64, device=self.device)
-            for b in range(2)
-        ]]
-        self._gather_pool_ptrs = [self._copy_dst_ptrs]
-        # a streamed layer's misses are copied by the driver from wherever their cells are: host
-        # addresses of the pools, and each chunk's snapshot of ``host_row``
-        self._pool_ptrs_host = ptrs
-        self._prefill_row_snapshot = torch.empty((total,), dtype=torch.int32, pin_memory=True)
+        # a streamed layer's hits come out of the cache for every non-empty bank
+        self._gather_bank_ids = [[k for k, r in enumerate(rows) if r > 0] for rows in self._row_bytes]
+        self._gather_feat_bytes = [
+            torch.tensor([self._row_bytes[g][k] for k in ids], dtype=torch.int64, device=self.device) if ids else None
+            for g, ids in enumerate(self._gather_bank_ids)
+        ]
+        stage_bufs = self._stage_banks if self._per_pool_banks else [c for _, c in self.banks]
+        self._gather_stage_ptrs = [
+            [
+                torch.tensor([stage_bufs[k].data_ptr() + b * self._stage_bytes[k] for k in ids],
+                             dtype=torch.int64, device=self.device)
+                for b in range(2)
+            ] if ids else None
+            for ids in self._gather_bank_ids
+        ]
+        if self._per_pool_banks:
+            self._gather_pool_ptrs = [
+                torch.tensor([self._pool_bank_views[p][k].data_ptr() for k in self._gather_bank_ids[self._pool_layout(p)]],
+                             dtype=torch.int64, device=self.device)
+                if self._gather_bank_ids[self._pool_layout(p)] else None
+                for p in range(len(self.pool_sizes))
+            ]
+        else:
+            self._gather_pool_ptrs = [
+                torch.tensor([self._copy_dst_ptrs_pool[p][k].item() for k in self._gather_bank_ids[self._pool_layout(p)]],
+                             dtype=torch.int64, device=self.device)
+                if self._gather_bank_ids[self._pool_layout(p)] else None
+                for p in range(len(self.pool_sizes))
+            ]
+        self._prefill_row_snapshot = torch.empty((self.num_layers * E,), dtype=torch.int32, pin_memory=True)
         self._prefill_rows_np = self._prefill_row_snapshot.numpy()
-        # host side: the cells released to the OS, and how far the cache shrank in each of the
-        # last cycles (one per idle point), which is how far the VRAM-only range may reach
-        self._cell_out = np.zeros(total, dtype=bool)
-        self._trough = self.active_slots
-        self._troughs: deque[int] = deque(maxlen=8)
-        # idle points each slot's resident has stayed (device), the residents at the last one,
-        # the VRAM-only experts each of the last cycles evicted, how many spare cells to set
-        # aside, the counter totals at the last idle point, and whether idle work is left
-        self.slot_age = torch.zeros(self.cache_size, dtype=torch.int32, device=self.device)
-        self._ids_at_idle = torch.full((self.cache_size,), -1, dtype=torch.int32, device=self.device)
-        self._step_at_idle = 0
-        self._spared: deque[int] = deque(maxlen=8)
-        self._spare_target = E
-        self._counts_at_idle = [0, 0, 0]
-        self._idle_pending = False
+        if len(self._pool_host_cells) == 1 and not self._per_pool_banks:
+            self._sync_single_pool_aliases(self._pool_host_cells[0])
+        else:
+            self.host_pools = {f"p{p}_{n}": hp for p, hc in enumerate(self._pool_host_cells) for n, hp in hc.host_pools.items()}
 
-    def _set_vram_only_end(self, end: int) -> None:
-        self.vram_only_end = end
-        self.vram_only_span[1] = end
+    def _set_vram_only_end(self, end: int, hc: "_PoolHostCells | None" = None) -> None:
+        if hc is None:
+            hc = self._pool_host_cells[0]
+        hc.vram_only_end = end
+        hc.vram_only_span[1] = end
+        if len(self._pool_host_cells) == 1 and not self._per_pool_banks:
+            self.vram_only_end = end
 
     def seed_vram_only(self, late=None) -> int:
         """Startup, on the empty cache at its settled size: make every slot above the prefill
-        buffers VRAM-only and fill them, releasing the host cells of what they hold, so the RAM
-        is saved from the first request on instead of as the cache warms up. ``late`` (the
-        loader's unread layers) go first, each read into its cells, taken into VRAM and released
-        before the next is read, so they never add to the RAM in use; one that no longer fits
-        stays in its cells. The rest is spread over the other layers. Which experts start in
-        VRAM does not matter: the LRU trades them for the routed ones. Returns the count."""
+        buffers VRAM-only and fill them, releasing the host cells of what they hold."""
         assert self.pooled and int((self.id_of_slot >= 0).sum()) == 0, "seed_vram_only needs an empty cache"
-        E, first = self.num_experts, self.vram_only_first
-        self._set_vram_only_end(self.active_slots)
-        self._trough = self.active_slots
-        end, slot = self.active_slots, first
-
-        def take(ids: torch.Tensor) -> None:
-            nonlocal slot
-            n = ids.numel()
-            self.evict_slots[:n] = torch.arange(slot, slot + n, device=self.device)
-            self.src_indices[:n] = ids
-            self.num_indices.fill_(n)
-            self._exchange(self.evict_slots, self.src_indices, self.num_indices, 0)
-            slot += n
-
+        E = self.num_experts
         late = late if late is not None else self._late
         self._late = None
-        self.vram_only_span[2] = 1
         late_layers = list(late.layers) if late is not None else []
+        late_set = set(late_layers)
         own = torch.arange(E, dtype=torch.int32, device=self.device)
-        for layer in late_layers:
-            late.load(layer)
-            self.host_row[layer * E : (layer + 1) * E] = layer * E + own
-            if slot < end:
-                take(layer * E + torch.arange(min(E, end - slot), device=self.device))
-                self._release_free_cells()
-        others = [i for i in range(self.num_layers) if i not in set(late_layers)]
-        if slot < end and others:
-            per_layer = min(E, -(-(end - slot) // len(others)))
-            ids = (torch.tensor(others, device=self.device)[None, :] * E
-                   + torch.arange(per_layer, device=self.device)[:, None]).reshape(-1)[: end - slot]
-            for i in range(0, ids.numel(), E):
-                take(ids[i : i + E])
-        self.num_indices.zero_()
-        self.vram_only_span[2] = 0
+        seeded = 0
+        for hc in self._pool_host_cells:
+            p = hc.pool_id
+            act_p = self.pool_active_slots[p]
+            first = hc.vram_only_first
+            self._set_vram_only_end(act_p, hc)
+            hc._trough = act_p
+            end, slot = act_p, first
+            hc.vram_only_span[2] = 1
+
+            def take(ids: torch.Tensor) -> None:
+                nonlocal slot
+                n = ids.numel()
+                self.evict_slots[:n] = torch.arange(slot, slot + n, device=self.device)
+                self.src_indices[:n] = ids
+                self.num_indices.fill_(n)
+                self._exchange_pool(hc, self.evict_slots, self.src_indices, self.num_indices, 0)
+                slot += n
+
+            for layer in [l for l in late_layers if l in hc.local_layer]:
+                late.load(layer)
+                loc = hc.local_layer[layer]
+                hc.host_row[loc * E : (loc + 1) * E] = loc * E + own
+                if slot < end:
+                    take(loc * E + torch.arange(min(E, end - slot), device=self.device))
+                    self._release_free_cells_pool(hc)
+            others = [hc.local_layer[l] for l in hc.layers if l not in late_set]
+            if slot < end and others:
+                per_layer = min(E, -(-(end - slot) // len(others)))
+                ids = (torch.tensor(others, device=self.device)[None, :] * E
+                       + torch.arange(per_layer, device=self.device)[:, None]).reshape(-1)[: end - slot]
+                for i in range(0, ids.numel(), E):
+                    take(ids[i : i + E])
+            self.num_indices.zero_()
+            hc.vram_only_span[2] = 0
+            hc._counts_at_idle = hc.xfer_counts.tolist()
+            hc._spare_target = E
+            hc._idle_pending = True
+            seeded += slot - first
         self._seat_vram_only()
-        self._counts_at_idle = self.xfer_counts.tolist()
-        # the seeded experts are not the ones the first requests want, and thousands leave in the
-        # first prompts whatever is set aside here: four times the spare cells left the first
-        # long prompt as slow (5.77 s against 5.74 s) and held 4 GiB more after loading
-        self._spare_target = self.num_experts
-        self._idle_pending = True
-        while self.settle_step():  # the first spare cells, and the seeded experts' cells released
+        while self.settle_step():
             pass
-        return slot - first
+        if len(self._pool_host_cells) == 1 and not self._per_pool_banks:
+            self._sync_single_pool_aliases(self._pool_host_cells[0])
+        return seeded
 
     def _seat_vram_only(self) -> None:
-        """Enter the VRAM-only experts in the slot tables (at start and after a reset), stamped
-        cold so the empty slots and the prefill fetches go before one of them is evicted."""
-        slots = (self.vram_only_owner >= 0).nonzero().squeeze(1)
-        owners = self.vram_only_owner[slots]
-        self.id_of_slot[slots] = owners
-        self.slot_for_id.view(-1)[owners.long()] = slots.to(torch.int32)
-        self.usage[slots] = SEEDED_USAGE
+        """Enter the VRAM-only experts in the slot tables (at start and after a reset), stamped cold."""
+        E = self.num_experts
+        for hc in self._pool_host_cells:
+            slots = (hc.vram_only_owner >= 0).nonzero().squeeze(1)
+            if not slots.numel():
+                continue
+            owners = hc.vram_only_owner[slots]
+            if len(self._pool_host_cells) == 1:
+                global_owners = owners
+            else:
+                layers_t = torch.tensor(hc.layers, dtype=torch.int32, device=self.device)
+                global_owners = layers_t[(owners // E).long()] * E + (owners % E)
+            id_of_slot, usage = self._pool_id_of_slot[hc.pool_id], self._pool_usage[hc.pool_id]
+            id_of_slot[slots] = global_owners
+            self.slot_for_id.view(-1)[global_owners.long()] = slots.to(torch.int32)
+            usage[slots] = SEEDED_USAGE
+        self.step.clamp_min_(SEEDED_USAGE)
+        step_val = int(self.step)
+        for hc in self._pool_host_cells:
+            hc._step_at_idle = step_val
+        if len(self._pool_host_cells) == 1 and not self._per_pool_banks:
+            self._step_at_idle = step_val
 
-    def _exchange(self, slots: torch.Tensor, ids: torch.Tensor, num: torch.Tensor, id_base: int,
-                  planned: bool = False) -> None:
-        """Bring experts ``id_base + ids[:num]`` from their host cells into ``slots[:num]``. A
-        VRAM-only resident is written to a host cell in the same pass: a spare one, or the
-        incoming expert's own (``plan_exchange``; ``planned``: the launch that chose the slots
-        did that already)."""
+    def _exchange_pool(self, hc: "_PoolHostCells", slots: torch.Tensor, ids: torch.Tensor, num: torch.Tensor,
+                       pool_base: int, planned: bool = False) -> None:
         from freetoken.kernel.fast_index_copy import fast_index_exchange_multi_jit
         from freetoken.moe.offload_kernels import plan_exchange
 
         if not planned:
-            plan_exchange(self, slots, ids, num, id_base)
+            plan_exchange(self, slots, ids, num, pool_base, pool_id=hc.pool_id)
+        layout = self._pool_layout(hc.pool_id)
         fast_index_exchange_multi_jit(
-            self._copy_dst_ptrs, self._pool_ptrs, self._copy_feat_bytes[0],  # host cells: one layout
+            self._copy_dst_ptrs_pool[hc.pool_id], hc.pool_ptrs, self._copy_feat_bytes[layout],
             slots, self.xfer_rows, self.xfer_store_rows, self.xfer_write_back, num,
+            host_strides=hc.host_strides,
         )
 
-    def _store(self, slots: torch.Tensor, cells: torch.Tensor) -> None:
-        """Write the bank rows of ``slots`` into host ``cells`` (device to host, tables untouched)."""
+    def _exchange(self, slots: torch.Tensor, ids: torch.Tensor, num: torch.Tensor, layer_id: int,
+                  planned: bool = False) -> None:
+        hc = self._host_cells(layer_id)
+        self._exchange_pool(hc, slots, ids, num, hc.local_layer[layer_id] * self.num_experts, planned=planned)
+
+    def _store_pool(self, hc: "_PoolHostCells", slots: torch.Tensor, cells: torch.Tensor) -> None:
         from freetoken.kernel.fast_index_copy import fast_index_exchange_multi_jit
 
         n = slots.numel()
@@ -1000,124 +1169,131 @@ class OffloadMoeCache:
         self.xfer_store_rows[:n] = cells
         self.xfer_write_back[:n] = 2
         self.num_indices.fill_(n)
+        layout = self._pool_layout(hc.pool_id)
         fast_index_exchange_multi_jit(
-            self._copy_dst_ptrs, self._pool_ptrs, self._copy_feat_bytes[0],  # host cells: one layout
+            self._copy_dst_ptrs_pool[hc.pool_id], hc.pool_ptrs, self._copy_feat_bytes[layout],
             self.evict_slots, self.xfer_store_rows, self.xfer_store_rows, self.xfer_write_back, self.num_indices,
+            host_strides=hc.host_strides,
         )
         self.num_indices.zero_()
 
-    def _take_cells(self, n: int, required: bool = True) -> torch.Tensor | None:
-        """``n`` free host cells, pinned: the ones still backed by RAM first, then released ones
-        (backed and pinned again here). There is a free or spare cell for every VRAM-only
-        expert, so ``n`` of them can always be stored once the spare cells are returned.
-        Not ``required``: as many as there are, or None if host RAM cannot back them
-        (``HostRamShort`` when required)."""
+    def _store(self, slots: torch.Tensor, cells: torch.Tensor) -> None:
+        self._store_pool(self._pool_host_cells[0], slots, cells)
+
+    def _take_cells(self, n: int, required: bool = True, hc: "_PoolHostCells | None" = None) -> torch.Tensor | None:
         import numpy as np
 
-        free = self.cell_free.nonzero().squeeze(1).cpu().numpy()
+        if hc is None:
+            hc = self._pool_host_cells[0]
+        free = hc.cell_free.nonzero().squeeze(1).cpu().numpy()
         if required and free.size < n:
-            self._return_spares(int(self.vram_only_span[3]))
-            free = self.cell_free.nonzero().squeeze(1).cpu().numpy()
-        elif required and int(self.vram_only_span[3]):
-            unbacked = n - int((~self._cell_out[free]).sum())
-            if unbacked > 0 and not self._ram_allows(unbacked, self.host_ram_keep_free):
-                # under the floor the spare cells, pinned already, take the stores first
-                self._return_spares(unbacked)
-                free = self.cell_free.nonzero().squeeze(1).cpu().numpy()
+            self._return_spares(int(hc.vram_only_span[3]), hc)
+            free = hc.cell_free.nonzero().squeeze(1).cpu().numpy()
+        elif required and int(hc.vram_only_span[3]):
+            unbacked = n - int((~hc._cell_out[free]).sum())
+            if unbacked > 0 and not self._ram_allows(unbacked, self.host_ram_keep_free, hc=hc):
+                self._return_spares(unbacked, hc)
+                free = hc.cell_free.nonzero().squeeze(1).cpu().numpy()
         assert free.size >= n or not required, f"{n} experts to store but {free.size} free host cells"
         n = min(n, int(free.size))
-        take = free[np.argsort(self._cell_out[free], kind="stable")[:n]]
-        back = take[self._cell_out[take]]
-        if back.size and not self._pin_cells(back):
+        take = free[np.argsort(hc._cell_out[free], kind="stable")[:n]]
+        back = take[hc._cell_out[take]]
+        if back.size and not self._pin_cells(back, hc=hc):
             if not required:
                 return None
             from freetoken.moe.host_banks import HostRamShort, host_ram_headroom
 
-            need = int(back.size) * self._cell_bytes * self.host_ram_ranks
+            need = int(back.size) * hc._cell_bytes * self.host_ram_ranks
             raise HostRamShort(
                 f"--moe-vram-only: {back.size} experts are leaving VRAM and need {need / 2**30:.1f} GiB "
                 f"of host RAM, but only {(host_ram_headroom() or 0) / 2**30:.1f} GiB is free. Stopping the "
                 f"server; free host RAM, cap the prefill chunk (--prefill-batch-max) or run without --moe-vram-only."
             )
         cells = torch.from_numpy(take).to(self.device)
-        self.cell_free[cells] = 0
+        hc.cell_free[cells] = 0
         return cells.to(torch.int32)
 
-    def _store_to_host(self, slots: torch.Tensor) -> None:
-        """Evict the VRAM-only experts in ``slots`` to host cells; the slots end up empty."""
+    def _store_to_host(self, slots: torch.Tensor, hc: "_PoolHostCells | None" = None) -> None:
         if not slots.numel():
             return
-        ids = self.vram_only_owner[slots].long()
-        cells = self._take_cells(slots.numel())
-        self._store(slots, cells)
-        self.host_row[ids] = cells
-        self.vram_only_owner[slots] = -1
-        self.slot_for_id.view(-1)[ids] = -1
-        self.id_of_slot[slots] = -1
-        self.usage[slots] = 0
+        if hc is None:
+            hc = self._pool_host_cells[0]
+        ids = hc.vram_only_owner[slots].long()
+        cells = self._take_cells(slots.numel(), hc=hc)
+        self._store_pool(hc, slots, cells)
+        hc.host_row[ids] = cells
+        hc.vram_only_owner[slots] = -1
+        if len(self._pool_host_cells) == 1:
+            g_ids = ids
+        else:
+            E = self.num_experts
+            layers_t = torch.tensor(hc.layers, dtype=torch.int64, device=self.device)
+            g_ids = layers_t[ids // E] * E + (ids % E)
+        self.slot_for_id.view(-1)[g_ids] = -1
+        self._pool_id_of_slot[hc.pool_id][slots] = -1
+        self._pool_usage[hc.pool_id][slots] = 0
 
-    def _release_free_cells(self, limit: int | None = None) -> int:
-        """Unpin the free cells still backed by RAM (at most ``limit``) and give them back;
-        returns the bytes."""
-        free = self.cell_free.nonzero().squeeze(1).cpu().numpy()
-        go = free[~self._cell_out[free]][:limit]
+    def _release_free_cells_pool(self, hc: "_PoolHostCells", limit: int | None = None) -> int:
+        free = hc.cell_free.nonzero().squeeze(1).cpu().numpy()
+        go = free[~hc._cell_out[free]][:limit]
         if not go.size:
             return 0
-        self._cell_out[go] = True
-        return sum(pool.release(go.tolist()) for pool in self.host_pools.values())
+        hc._cell_out[go] = True
+        return sum(pool.release(go.tolist()) for pool in hc.host_pools.values())
 
-    def _return_spares(self, n: int) -> None:
-        """Hand the top ``n`` spare cells back to the free cells."""
-        have = int(self.vram_only_span[3])
+    def _release_free_cells(self, limit: int | None = None) -> int:
+        return self._release_free_cells_pool(self._pool_host_cells[0], limit=limit)
+
+    def _return_spares(self, n: int, hc: "_PoolHostCells | None" = None) -> None:
+        if hc is None:
+            hc = self._pool_host_cells[0]
+        have = int(hc.vram_only_span[3])
         n = min(n, have)
         if n:
-            self.cell_free[self.spare_cells[have - n : have].long()] = 1
-            self.vram_only_span[3] = have - n
+            hc.cell_free[hc.spare_cells[have - n : have].long()] = 1
+            hc.vram_only_span[3] = have - n
 
     def settle_host_cells(self) -> None:
-        """Idle point (no request running), once per cycle of requests; it always runs to the
-        end. The experts that have kept their slots long enough give their host cells up, the
-        spare cells are topped up from those, and the range VRAM-only experts may use follows
-        the cache size of the last cycles (``_troughs``), so a lend or a prefill workspace that
-        comes and goes every turn never has to store experts back. What takes time, pinning
-        more spare cells and releasing the free ones, is left to ``settle_step``, except after
-        a cycle that swapped: that one pins a spare cell for every ``SWAPS_PER_PIN`` swaps
-        before the next request starts."""
         if not self.pooled:
             return
-        self._troughs.append(min(self._trough, self.active_slots))
-        self._trough = self.active_slots
-        first, end = self.vram_only_first, min(self._troughs)
-        if end > self.vram_only_end:
-            self._set_vram_only_end(end)
-        end = self.vram_only_end
+        if len(self._pool_host_cells) == 1 and not self._per_pool_banks and hasattr(self, "_spare_target"):
+            self._pool_host_cells[0]._spare_target = self._spare_target
+        for hc in self._pool_host_cells:
+            self._settle_pool(hc)
+        if len(self._pool_host_cells) == 1 and not self._per_pool_banks:
+            self._sync_single_pool_aliases(self._pool_host_cells[0])
+
+    def _settle_pool(self, hc: "_PoolHostCells") -> None:
+        act_p = self.pool_active_slots[hc.pool_id]
+        id_of_slot, usage = self._pool_id_of_slot[hc.pool_id], self._pool_usage[hc.pool_id]
+        hc._troughs.append(min(hc._trough, act_p))
+        hc._trough = act_p
+        first, end = hc.vram_only_first, min(hc._troughs)
+        if end > hc.vram_only_end:
+            self._set_vram_only_end(end, hc)
+        end = hc.vram_only_end
         step = int(self.step)
-        if step != self._step_at_idle:  # an idle point with nothing run since the last one ages nobody
-            # used since the last idle point (a hit stamps the step), by the expert that was there then
-            kept = (self.id_of_slot == self._ids_at_idle) & (self.id_of_slot >= 0) & (self.usage > self._step_at_idle)
-            self.slot_age = torch.where(kept, self.slot_age + 1, 0).to(torch.int32)
-            self._ids_at_idle = self.id_of_slot.clone()
-            self._step_at_idle = step
+        if step != hc._step_at_idle:
+            kept = (id_of_slot == hc._ids_at_idle) & (id_of_slot >= 0) & (usage > hc._step_at_idle)
+            hc.slot_age = torch.where(kept, hc.slot_age + 1, 0).to(torch.int32)
+            hc._ids_at_idle = id_of_slot.clone()
+            hc._step_at_idle = step
         slots = torch.arange(first, end, device=self.device)
-        settled = self.slot_age[first:end] >= SETTLED_AFTER
-        give = slots[settled & (self.vram_only_owner[first:end] < 0)]
-        self._give_up_cells(give)
-        counts = self.xfer_counts.tolist()
-        fetched, evicted, spared = (now - was for now, was in zip(counts, self._counts_at_idle))
-        self._counts_at_idle = counts
+        settled = hc.slot_age[first:end] >= SETTLED_AFTER
+        give = slots[settled & (hc.vram_only_owner[first:end] < 0)]
+        self._give_up_cells(give, hc)
+        counts = hc.xfer_counts.tolist()
+        fetched, evicted, spared = (now - was for now, was in zip(counts, hc._counts_at_idle))
+        hc._counts_at_idle = counts
         if fetched:
-            self._spared.append(evicted)
-            self._spare_target = self._spare_aim(end - first)
-        self._top_up_spares(pin=False)
+            hc._spared.append(evicted)
+            hc._spare_target = self._spare_aim(end - first, hc)
+        self._top_up_spares(pin=False, hc=hc)
         if evicted > spared:
-            # the cycle ran out of spare cells and swapped. Each swapped slot keeps writing back
-            # until a spare cell ends it, and the pinning that makes one is otherwise left to
-            # idle time a busy server never has: pin some here, for at most the time the swaps
-            # just cost
-            self._top_up_spares(pin=True, limit=max(1, (evicted - spared) // SWAPS_PER_PIN))
-        shed = self._shed()
-        end = self.vram_only_end
-        if fetched or shed:
+            self._top_up_spares(pin=True, limit=max(1, (evicted - spared) // SWAPS_PER_PIN), hc=hc)
+        shed = self._shed(hc)
+        end = hc.vram_only_end
+        if (fetched or shed) and len(self._pool_host_cells) == 1:
             floor = ""
             if self._pins_refused or self._cells_shed:
                 floor = (f"; under the {self.host_ram_keep_free / 2**30:.1f} GiB host RAM floor so far: "
@@ -1125,133 +1301,148 @@ class OffloadMoeCache:
             logger.info_rank0(
                 f"host cells: {fetched} experts fetched, {evicted} of them evicted a VRAM-only expert "
                 f"({spared} to a spare cell, {evicted - spared} swapped); {int(give.numel())} experts gave their "
-                f"cells up, {int((self.vram_only_owner >= 0).sum())} of {self._cell_out.size} are in VRAM only "
-                f"(slots {first}..{end} of {self.active_slots}), {int((~self._cell_out).sum())} host cells in RAM, "
-                f"{int(self.vram_only_span[3])} of them spare (aim {self._spare_target})" + floor
+                f"cells up, {int((hc.vram_only_owner >= 0).sum())} of {hc._cell_out.size} are in VRAM only "
+                f"(slots {first}..{end} of {act_p}), {int((~hc._cell_out).sum())} host cells in RAM, "
+                f"{int(hc.vram_only_span[3])} of them spare (aim {hc._spare_target})" + floor
             )
-        self._idle_pending = True
+        hc._idle_pending = True
 
-    def _give_up_cells(self, slots: torch.Tensor) -> None:
-        """The cached experts in ``slots`` (in the VRAM-only range, each with a host copy) become
-        VRAM-only; their cells are free."""
-        if slots.numel():
-            ids = self.id_of_slot[slots].long()
-            self.cell_free[self.host_row[ids].long()] = 1
-            self.host_row[ids] = -1
-            self.vram_only_owner[slots] = ids.to(torch.int32)
+    def _give_up_cells(self, slots: torch.Tensor, hc: "_PoolHostCells | None" = None) -> None:
+        if not slots.numel():
+            return
+        if hc is None:
+            hc = self._pool_host_cells[0]
+        g_ids = self._pool_id_of_slot[hc.pool_id][slots].long()
+        if len(self._pool_host_cells) == 1:
+            l_ids = g_ids
+        else:
+            E = self.num_experts
+            l_map = torch.tensor([hc.local_layer.get(l, 0) for l in range(self.num_layers)], dtype=torch.int64, device=self.device)
+            l_ids = l_map[g_ids // E] * E + (g_ids % E)
+        hc.cell_free[hc.host_row[l_ids].long()] = 1
+        hc.host_row[l_ids] = -1
+        hc.vram_only_owner[slots] = l_ids.to(torch.int32)
 
-    def _shed(self) -> int:
-        """Idle point with less host RAM free than ``host_ram_keep_free``: release cells without
-        losing an expert. Free and spare cells go first, then the host copies of experts cached in
-        the VRAM-only range, most recently used first (the last to be evicted and written back); a
-        prefill chunk's fetches, the next victims, keep theirs. The range takes the whole cache
-        again at once: a workspace that comes back then stores experts, which costs time, not RAM.
-        Returns the cells released."""
+    def _shed(self, hc: "_PoolHostCells | None" = None) -> int:
         from freetoken.moe.host_banks import host_ram_headroom
 
+        if hc is None:
+            hc = self._pool_host_cells[0]
         room = host_ram_headroom() if self.host_ram_keep_free else None
         if room is None or room >= self.host_ram_keep_free:
             return 0
-        if self.vram_only_end < self.active_slots:
-            self._troughs.clear()
-            self._set_vram_only_end(self.active_slots)
-        first, end = self.vram_only_first, self.vram_only_end
-        want = -(-(self.host_ram_keep_free - room) // (self._cell_bytes * self.host_ram_ranks))
-        self._return_spares(int(self.vram_only_span[3]))
-        free = self.cell_free.nonzero().squeeze(1).cpu().numpy()
-        short = want - int((~self._cell_out[free]).sum())
+        act_p = self.pool_active_slots[hc.pool_id]
+        if hc.vram_only_end < act_p:
+            hc._troughs.clear()
+            self._set_vram_only_end(act_p, hc)
+        first, end = hc.vram_only_first, hc.vram_only_end
+        want = -(-(self.host_ram_keep_free - room) // (max(1, hc._cell_bytes) * self.host_ram_ranks))
+        self._return_spares(int(hc.vram_only_span[3]), hc)
+        free = hc.cell_free.nonzero().squeeze(1).cpu().numpy()
+        short = want - int((~hc._cell_out[free]).sum())
         if short > 0:
+            id_of_slot, usage = self._pool_id_of_slot[hc.pool_id], self._pool_usage[hc.pool_id]
             slots = torch.arange(first, end, device=self.device)
-            held = slots[(self.vram_only_owner[first:end] < 0) & (self.id_of_slot[first:end] >= 0)
-                         & (self.usage[first:end] > SEEDED_USAGE)]
-            self._give_up_cells(held[self.usage[held].argsort(descending=True)[:short]])
-        n = self._release_free_cells(limit=want) // max(1, self._cell_bytes)
+            held = slots[(hc.vram_only_owner[first:end] < 0) & (id_of_slot[first:end] >= 0)
+                         & (usage[first:end] > SEEDED_USAGE)]
+            self._give_up_cells(held[usage[held].argsort(descending=True)[:short]], hc)
+        n = self._release_free_cells_pool(hc, limit=want) // max(1, hc._cell_bytes)
         self._cells_shed += n
         return n
 
-    def _spare_aim(self, span: int) -> int:
-        """Spare cells to set aside: what three out of four of the last cycles evicted and a
-        quarter more, between one layer's worth and a quarter of the range. A spare cell is
-        RAM held empty, but an eviction that finds none swaps, and the expert swapped in is the
-        next victim, so that slot then writes back at every reuse until a spare ends it. The
-        rare cycle that needs more (a new conversation evicts thousands) swaps for the rest:
-        sizing for the busiest cycle instead held 3.5 GiB more on two GPUs for a time to first
-        token inside the run-to-run spread (0.81 against 0.84 ms per prompt token)."""
-        seen = sorted(self._spared)
+    def _spare_aim(self, span: int, hc: "_PoolHostCells | None" = None) -> int:
+        if hc is None:
+            hc = self._pool_host_cells[0]
+        seen = sorted(hc._spared)
         want = seen[(3 * (len(seen) - 1)) // 4] * 5 // 4 if seen else 0
         return max(self.num_experts, min(want, span // 4))
 
-    def _top_up_spares(self, pin: bool, limit: int | None = None) -> int:
-        """Move free cells to the spare cells until there are ``_spare_target``: the pinned ones,
-        and with ``pin`` up to ``limit`` released ones, pinned again (none if host RAM is
-        short). Returns how many were added; hands the surplus back if there are too many."""
-        have, want = int(self.vram_only_span[3]), self._spare_target
+    def _top_up_spares(self, pin: bool, limit: int | None = None, hc: "_PoolHostCells | None" = None) -> int:
+        if hc is None:
+            hc = self._pool_host_cells[0]
+        want = hc._spare_target
+        have = int(hc.vram_only_span[3])
         if have > want:
-            self._return_spares(have - want)
+            self._return_spares(have - want, hc)
             return 0
         if have == want:
             return 0
-        free = self.cell_free.nonzero().squeeze(1)
-        out = torch.from_numpy(self._cell_out).to(self.device)[free]
+        free = hc.cell_free.nonzero().squeeze(1)
+        out = torch.from_numpy(hc._cell_out).to(self.device)[free]
         cells = free[~out][: want - have]
         if pin and cells.numel() < want - have:
             more = free[out][: min(want - have - int(cells.numel()), limit or want)]
-            if more.numel() and self._pin_cells(more.cpu().numpy(), self.host_ram_keep_free):
+            if more.numel() and self._pin_cells(more.cpu().numpy(), self.host_ram_keep_free, hc=hc):
                 cells = torch.cat([cells, more])
             elif more.numel():
                 self._pins_refused += 1
         n = int(cells.numel())
         if n:
-            self.cell_free[cells] = 0
-            self.spare_cells[have : have + n] = cells.to(torch.int32)
-            self.vram_only_span[3] = have + n
+            hc.cell_free[cells] = 0
+            hc.spare_cells[have : have + n] = cells.to(torch.int32)
+            hc.vram_only_span[3] = have + n
         return n
 
-    def _ram_allows(self, cells: int, keep_free: int = 0) -> bool:
-        """Whether pinning ``cells`` more cells leaves ``keep_free`` bytes of host RAM. Every TP rank
-        pins the same count at the same points, so each one counts the RAM of all."""
+    def _ram_allows(self, cells: int, keep_free: int = 0, hc: "_PoolHostCells | None" = None) -> bool:
         from freetoken.moe.host_banks import host_ram_headroom
 
+        if hc is None:
+            hc = self._pool_host_cells[0]
         room = host_ram_headroom()
-        return room is None or cells * self._cell_bytes * self.host_ram_ranks + keep_free <= room
+        return room is None or cells * hc._cell_bytes * self.host_ram_ranks + keep_free <= room
 
-    def _pin_cells(self, cells, keep_free: int = 0) -> bool:
-        """Back released ``cells`` with RAM and pin them again; False (nothing done) if that would
-        leave less than ``keep_free`` of host RAM."""
-        if not self._ram_allows(int(cells.size), keep_free):
+    def _pin_cells(self, cells, keep_free: int = 0, hc: "_PoolHostCells | None" = None) -> bool:
+        if hc is None:
+            hc = self._pool_host_cells[0]
+        if not self._ram_allows(int(cells.size), keep_free, hc=hc):
             return False
-        for pool in self.host_pools.values():
+        for pool in hc.host_pools.values():
             pool.commit(cells.tolist())
-        self._cell_out[cells] = False
+        hc._cell_out[cells] = False
         return True
 
     def settle_step(self, batch: int = 16) -> bool:
-        """One small piece of idle work (a few milliseconds: a request that arrives meanwhile
-        waits for it); True while more is left. Pins more spare cells if the free pinned ones
-        did not cover them (not if host RAM is short), then releases the free cells beyond them."""
-        if not self.pooled or not self._idle_pending:
+        if not self.pooled:
             return False
-        if self._top_up_spares(pin=True, limit=batch):
-            return True
-        if self._release_free_cells(limit=2 * batch):
-            return True
-        self._idle_pending = False
+        if len(self._pool_host_cells) == 1 and not self._per_pool_banks and hasattr(self, "_spare_target"):
+            self._pool_host_cells[0]._spare_target = self._spare_target
+        for hc in self._pool_host_cells:
+            if not hc._idle_pending:
+                continue
+            if self._top_up_spares(pin=True, limit=batch, hc=hc):
+                return True
+            if self._release_free_cells_pool(hc, limit=2 * batch):
+                return True
+            hc._idle_pending = False
+        if len(self._pool_host_cells) == 1 and not self._per_pool_banks:
+            self._idle_pending = False
         return False
 
     def cpu_banks(self) -> tuple[dict[str, list[torch.Tensor]], int]:
-        """What a CPU expert executor reads: per-layer host banks by name and their row count.
-        With host cells every layer reads the same pool and routes carry cells (``cpu_rows``)
-        in place of expert ids."""
         if not self.pooled:
             return self.bank_sources, self.num_experts
-        return ({name: [pool.tensor] * self.num_layers for name, pool in self.host_pools.items()},
-                self.num_layers * self.num_experts)
+        if len(self._pool_host_cells) == 1:
+            hc = self._pool_host_cells[0]
+            return ({name: [pool.tensor] * self.num_layers for name, pool in hc.host_pools.items()},
+                    self.num_layers * self.num_experts)
+        out: dict[str, list[torch.Tensor]] = {}
+        for name in self.bank_schema:
+            per_layer = []
+            for l in range(self.num_layers):
+                hc = self._host_cells(l)
+                hp = hc.host_pools.get(name)
+                per_layer.append(hp.tensor if hp is not None else self.bank_sources[name][l])
+            out[name] = per_layer
+        return out, max(hc.total for hc in self._pool_host_cells)
 
     def cpu_rows(self, layer_id: int, expert_ids: torch.Tensor) -> torch.Tensor:
-        """The row of each expert of ``layer_id`` in the banks of ``cpu_banks`` (-1: none)."""
         if not self.pooled:
             return expert_ids
-        return self.host_row[expert_ids.long() + layer_id * self.num_experts]
+        hc = self._host_cells(layer_id)
+        loc = hc.local_layer[layer_id]
+        safe = expert_ids.long().clamp_min(0)
+        rows = hc.host_row[safe + loc * self.num_experts]
+        return torch.where(expert_ids >= 0, rows, -1)
 
     def validate_rebuild(self, cache_size: int, pool_sizes: list[int] | None = None) -> None:
         """Pure geometry validation of a rebuild target (no GPU side effects).
@@ -1315,6 +1506,8 @@ class OffloadMoeCache:
         self._stage_tails = []
         self.cache_size = cache_size
         self.pool_sizes = sizes
+        self.pool_active_slots = list(sizes)
+        self.active_slots = cache_size
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
             torch.cuda.empty_cache()
@@ -1470,6 +1663,10 @@ class OffloadMoeCache:
     def begin_prefill(self) -> None:
         if not self.prefill_overlap:
             return
+        if self._per_pool_banks:
+            el = self._elastic_vram()
+            if el is not None:
+                el.acquire_stage(2)
         self._evacuate_prefill_buffers()
         self._prefill_buffer_layer = [None, None]
         self._prefill_buffer_released = [True, True]
@@ -1490,7 +1687,15 @@ class OffloadMoeCache:
             with torch.cuda.stream(self.prefill_copy_stream):
                 self._prefill_slot_snapshot.copy_(self.slot_for_id, non_blocking=True)
                 if self.pooled:
-                    self._prefill_row_snapshot.copy_(self.host_row, non_blocking=True)
+                    E = self.num_experts
+                    if len(self._pool_host_cells) == 1:
+                        self._prefill_row_snapshot.copy_(self._pool_host_cells[0].host_row, non_blocking=True)
+                    else:
+                        snap_2d = self._prefill_row_snapshot.view(self.num_layers, E)
+                        for hc in self._pool_host_cells:
+                            hr_2d = hc.host_row.view(len(hc.layers), E)
+                            for loc, l in enumerate(hc.layers):
+                                snap_2d[l].copy_(hr_2d[loc], non_blocking=True)
             self.prefill_copy_stream.synchronize()
 
     def prefetch_prefill_layer(self, layer_id: int) -> None:
@@ -1635,11 +1840,13 @@ class OffloadMoeCache:
                 starts = src_rows = miss[run_starts]
                 lengths = np.diff(np.concatenate((run_starts, [miss.size])))
             dst, src, nbytes = [], [], []
+            hc = self._host_cells(layer_id) if self.pooled else None
             for b, feat in enumerate(self._row_bytes[layout]):
                 stage = self._copy_dst_ptrs_host[b] + buffer_id * self._stage_bytes[b]
                 if feat == 0:
                     continue
-                base = self._pool_ptrs_host[b] if self.pooled else self._copy_src_ptrs_host[layer_id][b]
+                base = hc.pool_ptrs_host[b] if self.pooled else self._copy_src_ptrs_host[layer_id][b]
+                h_stride = hc.host_strides_host[b] if self.pooled else feat
                 if feat < _SMALL_BANK_FEAT_BYTES and not self.pooled:
                     # Whole layer as one entry, EVEN with zero misses: it keeps every
                     # batch entry above the driver's async floor and covers the hit
@@ -1649,9 +1856,25 @@ class OffloadMoeCache:
                     nbytes.append(E * feat)
                 elif miss.size:
                     dst.append(stage + starts * feat)
-                    src.append(base + src_rows * feat)
+                    src.append(base + src_rows * h_stride)
                     nbytes.append(lengths * feat)
             if dst:
+                if self.pooled and miss.size:
+                    bad = (rows < 0) | (rows >= hc.total)
+                    if bad.any():
+                        idx = int(np.nonzero(bad)[0][0])
+                        raise RuntimeError(
+                            f"_prefetch_split layer={layer_id} pool={pool} expert={int(miss[idx])} "
+                            f"has invalid host_row={int(rows[idx])} (total={hc.total}, snap={int(snap[miss[idx]])}, "
+                            f"stable_from={self._pool_stable_from[pool]})"
+                        )
+                    out_mask = hc._cell_out[rows]
+                    if out_mask.any():
+                        idx = int(np.nonzero(out_mask)[0][0])
+                        raise RuntimeError(
+                            f"_prefetch_split layer={layer_id} pool={pool} expert={int(miss[idx])} "
+                            f"points to released host cell {int(rows[idx])}"
+                        )
                 flat = lambda parts: torch.from_numpy(np.concatenate([np.atleast_1d(x) for x in parts]).astype(np.int64))
                 self._batch_memcpy(flat(dst), flat(src), flat(nbytes), torch.cuda.current_stream(self.device).cuda_stream)
             self.prefill_ready_events[buffer_id].record(self.prefill_copy_stream)
@@ -1672,14 +1895,19 @@ class OffloadMoeCache:
 
     def release_prefill_layer(self, layer_id: int) -> None:
         if layer_id == self.num_layers - 1:
-            # the staged slots were invalidated and nothing registers them within the forward, so their bytes are free to clear
-            for b in range(2):
-                if self._stage_dirty[b]:
-                    # staged rows left there may be shifted or of another quant, and kernels still read them: MMQ past a slot's last row, weight-0 routes on slot 0
-                    for (_, cache), stage in zip(self.banks, self._stage_bytes):
-                        cache.view(-1).view(torch.uint8)[b * stage : (b + 1) * stage].zero_()
-                    self._stage_dirty[b] = False
+            if not self._per_pool_banks:
+                # the staged slots were invalidated and nothing registers them within the forward, so their bytes are free to clear
+                for b in range(2):
+                    if self._stage_dirty[b]:
+                        # staged rows left there may be shifted or of another quant, and kernels still read them: MMQ past a slot's last row, weight-0 routes on slot 0
+                        for (_, cache), stage in zip(self.banks, self._stage_bytes):
+                            cache.view(-1).view(torch.uint8)[b * stage : (b + 1) * stage].zero_()
+                        self._stage_dirty[b] = False
         if not self.prefill_overlap:
+            if layer_id == self.num_layers - 1 and self._per_pool_banks:
+                el = self._elastic_vram()
+                if el is not None:
+                    el.release_stage()
             return
         buffer_id = layer_id % 2
         if self._prefill_buffer_layer[buffer_id] != layer_id:
@@ -1688,6 +1916,10 @@ class OffloadMoeCache:
             self.prefill_release_events[buffer_id].record(torch.cuda.current_stream(self.device))
             self._prefill_buffer_has_release_event[buffer_id] = True
         self._prefill_buffer_released[buffer_id] = True
+        if layer_id == self.num_layers - 1 and self._per_pool_banks:
+            el = self._elastic_vram()
+            if el is not None:
+                el.release_stage()
 
     def decode_copy_stream(self) -> torch.cuda.Stream:
         """The side stream decode's overlapped ``copy_missing`` runs on (one per cache)."""
@@ -1703,7 +1935,10 @@ class OffloadMoeCache:
             # ``expert_ids`` still holds raw expert ids here (the kernel rewrites them to
             # slot ids in place), so snapshot the routing histogram before that happens.
             ids = expert_ids.reshape(-1).long()
-            self.decode_freq[layer_id].scatter_add_(0, ids, torch.ones_like(ids))
+            valid = ids >= 0
+            if valid.any():
+                v_ids = ids[valid]
+                self.decode_freq[layer_id].scatter_add_(0, v_ids, torch.ones_like(v_ids))
         self._pending_src_layer = layer_id
         self._pending_whole_layer = False
         self._pending_planned = ensure_experts(self, layer_id, expert_ids)
@@ -1725,7 +1960,10 @@ class OffloadMoeCache:
 
         if self.collect_decode_freq:
             ids = expert_ids.reshape(-1).long()
-            self.decode_freq[layer_id].scatter_add_(0, ids, torch.ones_like(ids))
+            valid = ids >= 0
+            if valid.any():
+                v_ids = ids[valid]
+                self.decode_freq[layer_id].scatter_add_(0, v_ids, torch.ones_like(v_ids))
         self._pending_src_layer = layer_id
         self._pending_whole_layer = False
         self._pending_planned = False
@@ -1805,11 +2043,20 @@ class OffloadMoeCache:
             # index_fill_, not ``usage[idx] = PREFILL_USAGE``: a Python-scalar setitem copies the
             # value from pageable host memory, which blocks the host until the stream drains --
             # here until the PCIe fetch lands, holding back the CPU half of a hybrid prefill.
-            self.usage.index_fill_(0, self.evict_slots[:n].long(), PREFILL_USAGE)
+            usage = (
+                self._pool_usage[self.pool_of_layer[self._pending_src_layer]]
+                if self._pending_src_layer is not None
+                else self.usage
+            )
+            usage.index_fill_(0, self.evict_slots[:n].long(), PREFILL_USAGE)
 
     def materialize_layer(self, layer_id: int) -> None:
         from freetoken.moe.offload_kernels import materialize_layer
 
+        if self._per_pool_banks:
+            el = self._elastic_vram()
+            if el is not None:
+                el.acquire_stage(1)
         self._pending_src_layer = layer_id
         self._pending_whole_layer = True
         materialize_layer(self, layer_id)
@@ -1823,8 +2070,10 @@ class OffloadMoeCache:
             name: t.clone() for name, t in vars(self).items()
             if isinstance(t, torch.Tensor) and t.is_cuda and t.nbytes <= 64 << 20
         }
-        ids = torch.arange(self.num_experts, dtype=torch.int32, device=self.device)
-        self.ensure_experts(0, ids)
+        for p, act_p in enumerate(self.pool_active_slots):
+            layer_id = self.pool_of_layer.index(p)
+            ids = torch.arange(min(self.num_experts, act_p), dtype=torch.int32, device=self.device)
+            self.ensure_experts(layer_id, ids)
         torch.cuda.synchronize(self.device)
         for name, t in state.items():
             getattr(self, name).copy_(t)
@@ -1838,99 +2087,168 @@ class OffloadMoeCache:
         self._apply_fence()  # reset_cache zeroes every slot's usage, inactive ones included
         if self.pooled:
             self._seat_vram_only()
-            self._step_at_idle = 0  # the step counter started over
         # Per-expert recency is not cache_size-shaped, so reset_cache leaves it alone; wipe
         # it here so a new sequence starts with cold hybrid fetch priorities.
         self.expert_recency.fill_(-1)
         self.fetch_credit.zero_()
 
     def _apply_fence(self) -> None:
-        if self.active_slots < self.cache_size:
-            self.usage[self.active_slots :].fill_(FENCE_USAGE)
+        for p, (act_p, cap_p) in enumerate(zip(self.pool_active_slots, self.pool_sizes)):
+            if act_p < cap_p:
+                self._pool_usage[p][act_p:].fill_(FENCE_USAGE)
 
     def bank_row_bytes(self) -> dict[str, int]:
         """Bytes of one slot's row in each bank cache."""
+        if self._per_pool_banks:
+            return {
+                name: self._row_bytes[0][k]
+                for k, name in enumerate(self.bank_schema)
+            }
         return {
             name: math.prod(cache.shape[1:]) * cache.element_size()
             for name, cache in self.bank_caches.items()
         }
 
-    def shrink_active(self, n: int) -> int:
-        """Retire slots ``[n, active_slots)`` and return how many experts moved down.
+    def shrink_active(self, n: int | list[int]) -> int:
+        """Retire slots ``[n, active_slots)`` (or per-pool ``[n[p], pool_active_slots[p])``)
+        and return how many experts moved down."""
+        targets = [n] if isinstance(n, int) else list(n)
+        assert len(targets) == len(self.pool_sizes)
+        if len(targets) == 1 and not self._per_pool_banks:
+            old = self.pool_active_slots[0]
+            target = targets[0]
+            floor = 2 * self.num_experts if self.prefill_overlap else self.num_experts
+            assert floor <= target <= old, f"cannot shrink {old} -> {target} slots (floor {floor})"
+            if target == old:
+                return 0
+            flat = self.slot_for_id.view(-1)
+            moved = 0
+            if not self.pooled:
+                moved = self._move_hotter(torch.arange(target, old, device=self.device),
+                                          torch.arange(target, device=self.device))
+            else:
+                moved = self._shrink_pool(0, target, old, flat)
+                self._sync_single_pool_aliases(self._pool_host_cells[0])
+            tail_ids = self.id_of_slot[target:old]
+            flat[tail_ids[tail_ids >= 0].long()] = -1
+            self.id_of_slot[target:old] = -1
+            self.pool_active_slots[0] = target
+            self.active_slots = target
+            self._apply_fence()
+            return moved
 
-        The retired slots' most recently used experts are copied over the least recently used
-        slots below ``n`` when they are hotter, so the survivors are what an ``n``-slot LRU
-        would hold; everything left in the retired range is evicted and fenced. The device must
-        be idle (no forward reading the tables or banks), and the caller unmaps the retired
-        rows afterwards.
-
-        With host cells, an expert of a slot above the VRAM-only range (it has a host copy)
-        only moves over one that has one too, which costs nothing. When the range itself
-        shrinks, see ``_shrink_vram_only_range``.
-        """
-        old = self.active_slots
-        floor = 2 * self.num_experts if self.prefill_overlap else self.num_experts
-        assert floor <= n <= old, f"cannot shrink {old} -> {n} slots (floor {floor})"
-        if n == old:
-            return 0
         flat = self.slot_for_id.view(-1)
         moved = 0
-        if not self.pooled:
-            moved = self._move_hotter(torch.arange(n, old, device=self.device),
-                                      torch.arange(n, device=self.device))
-        else:
-            first, end = self.vram_only_first, self.vram_only_end
-            self._trough = min(self._trough, n)
-            keep = max(n, end)
-            ranged = torch.arange(first, min(end, keep), device=self.device)
-            copies = torch.cat([torch.arange(first, device=self.device),
-                                ranged[self.vram_only_owner[ranged] < 0],
-                                torch.arange(end, keep, device=self.device)])
-            moved = self._move_hotter(torch.arange(keep, old, device=self.device), copies)
-            if n < end:
-                moved += self._shrink_vram_only_range(n)
-        tail_ids = self.id_of_slot[n:old]
-        flat[tail_ids[tail_ids >= 0].long()] = -1
-        self.id_of_slot[n:old] = -1
-        self.active_slots = n
+        for p, (target, old) in enumerate(zip(targets, self.pool_active_slots)):
+            if target == old:
+                continue
+            assert 0 < target <= old, f"pool {p}: cannot shrink {old} -> {target}"
+            moved += self._shrink_pool(p, target, old, flat)
+            self.pool_active_slots[p] = target
+        self.active_slots = sum(self.pool_active_slots)
         self._apply_fence()
         return moved
 
-    def _shrink_vram_only_range(self, n: int) -> int:
-        """Host cells: retire slots ``[n, vram_only_end)`` of the range; returns how many experts
-        moved down. Dropping an expert that has a host copy is free, while one that has none
-        needs a cell pinned and its bytes stored (0.3 ms each, 0.8 s for the 2,400 slots a 16k
-        prompt takes on two GPUs). So the slots below ``n`` whose residents have host copies go
-        first to the hotter experts from above, then to the VRAM-only ones left there whatever
-        their age. Only what still has no place competes by use with the VRAM-only experts that
-        stay, and the losers are stored."""
-        first, end, dev = self.vram_only_first, self.vram_only_end, self.device
+    def _shrink_pool(self, p: int, target: int, old: int, flat: torch.Tensor) -> int:
+        id_of_slot, usage = self._pool_id_of_slot[p], self._pool_usage[p]
+        if self.pooled:
+            hc = self._pool_host_cells[p]
+            first, end = hc.vram_only_first, hc.vram_only_end
+            hc._trough = min(hc._trough, target)
+            keep = max(target, end)
+            ranged = torch.arange(first, min(end, keep), device=self.device)
+            copies = torch.cat([torch.arange(first, device=self.device),
+                                ranged[hc.vram_only_owner[ranged] < 0],
+                                torch.arange(end, keep, device=self.device)])
+            moved = self._move_hotter_pool(p, torch.arange(keep, old, device=self.device), copies)
+            if target < end:
+                moved += self._shrink_vram_only_range(target, hc)
+            tail_ids = id_of_slot[target:old]
+            flat[tail_ids[tail_ids >= 0].long()] = -1
+            id_of_slot[target:old] = -1
+            return moved
+        src_pool = torch.arange(target, old, device=self.device)
+        dst_pool = torch.arange(target, device=self.device)
+        moved = self._move_hotter_pool(p, src_pool, dst_pool)
+        tail_ids = id_of_slot[target:old]
+        flat[tail_ids[tail_ids >= 0].long()] = -1
+        id_of_slot[target:old] = -1
+        return moved
+
+    def _move_hotter_pool(self, p: int, src_pool: torch.Tensor, dst_pool: torch.Tensor) -> int:
+        id_of_slot, usage = self._pool_id_of_slot[p], self._pool_usage[p]
+        resident = src_pool[id_of_slot[src_pool] >= 0]
+        if not resident.numel() or not dst_pool.numel():
+            return 0
+        k = min(int(resident.numel()), int(dst_pool.numel()))
+        hot_use, hot_order = usage[resident].sort(descending=True)
+        cold_use, cold_order = usage[dst_pool].sort()
+        take = int((hot_use[:k] > cold_use[:k]).sum())
+        if not take:
+            return 0
+        src, dst = resident[hot_order[:take]], dst_pool[cold_order[:take]]
+        self._move_slots_pool(p, src, dst)
+        return take
+
+    def _move_slots_pool(self, p: int, src: torch.Tensor, dst: torch.Tensor) -> None:
+        id_of_slot, usage = self._pool_id_of_slot[p], self._pool_usage[p]
+        flat = self.slot_for_id.view(-1)
+        for v in self._pool_bank_views[p]:
+            if v.numel() == 0:
+                continue
+            rows = v.view(v.shape[0], -1).view(torch.uint8)
+            for i in range(0, src.numel(), 64):
+                rows[dst[i : i + 64]] = rows[src[i : i + 64]]
+        dst_old = id_of_slot[dst]
+        flat[dst_old[dst_old >= 0].long()] = -1
+        src_ids = id_of_slot[src]
+        id_of_slot[dst] = src_ids
+        usage[dst] = usage[src]
+        flat[src_ids.long()] = dst.to(torch.int32)
+        id_of_slot.index_fill_(0, src, -1)
+        usage.index_fill_(0, src, 0)
+        if self.pooled:
+            hc = self._pool_host_cells[p]
+            hc.vram_only_owner[dst] = hc.vram_only_owner[src]
+            hc.vram_only_owner.index_fill_(0, src, -1)
+
+    def _shrink_vram_only_range(self, n: int, hc: "_PoolHostCells | None" = None) -> int:
+        if hc is None:
+            hc = self._pool_host_cells[0]
+        p = hc.pool_id
+        first, end, dev = hc.vram_only_first, hc.vram_only_end, self.device
         retired, kept = torch.arange(n, end, device=dev), torch.arange(first, n, device=dev)
-        held = kept[self.vram_only_owner[kept] < 0]
-        src, dst = self._hotter_pairs(retired, held)
-        if src.numel():
-            self._move_slots(src, dst)
-        moved = int(src.numel())
-        open_ = torch.ones(n, dtype=torch.bool, device=dev)
-        open_[dst] = False
-        held = held[open_[held]]
-        left = retired[self.vram_only_owner[retired] >= 0]
-        k = min(int(left.numel()), int(held.numel()))
+        held = kept[hc.vram_only_owner[kept] < 0]
+        moved = self._move_hotter_pool(p, retired, held)
+        id_of_slot, usage = self._pool_id_of_slot[p], self._pool_usage[p]
+        left = retired[hc.vram_only_owner[retired] >= 0]
+        held_after = kept[hc.vram_only_owner[kept] < 0]
+        k = min(int(left.numel()), int(held_after.numel()))
         if k:
-            src = left[self.usage[left].argsort(descending=True)[:k]]
-            dst = held[self.usage[held].argsort()[:k]]
-            self._move_slots(src, dst)
+            src = left[usage[left].argsort(descending=True)[:k]]
+            dst = held_after[usage[held_after].argsort()[:k]]
+            self._move_slots_pool(p, src, dst)
             moved += k
-        left = retired[self.vram_only_owner[retired] >= 0]
+        left = retired[hc.vram_only_owner[retired] >= 0]
         if left.numel():
-            src, dst = self._hotter_pairs(left, kept[self.vram_only_owner[kept] >= 0])
+            kept_vo = kept[hc.vram_only_owner[kept] >= 0]
+            resident = left[id_of_slot[left] >= 0]
+            take = 0
+            src = resident[:0]
+            dst = kept_vo[:0]
+            if resident.numel() and kept_vo.numel():
+                kk = min(int(resident.numel()), int(kept_vo.numel()))
+                hot_use, hot_order = usage[resident].sort(descending=True)
+                cold_use, cold_order = usage[kept_vo].sort()
+                take = int((hot_use[:kk] > cold_use[:kk]).sum())
+                src, dst = resident[hot_order[:take]], kept_vo[cold_order[:take]]
             leaving = torch.ones(end, dtype=torch.bool, device=dev)
             leaving[src] = False
-            self._store_to_host(torch.cat([dst, left[leaving[left]]]))
+            self._store_to_host(torch.cat([dst, left[leaving[left]]]), hc=hc)
             if src.numel():
-                self._move_slots(src, dst)
+                self._move_slots_pool(p, src, dst)
             moved += int(src.numel())
-        self._set_vram_only_end(n)
+        self._set_vram_only_end(n, hc)
         return moved
 
     def _hotter_pairs(self, src: torch.Tensor, dst: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -2004,12 +2322,17 @@ class OffloadMoeCache:
             self.vram_only_owner[dst[held]] = movers.to(torch.int32)
         return int(src.numel())
 
-    def grow_active(self, n: int) -> None:
+    def grow_active(self, n: int | list[int]) -> None:
         """Open slots ``[active_slots, n)`` as empty, first-to-fill LRU slots. The caller maps
         their rows first."""
-        assert self.active_slots <= n <= self.cache_size, (self.active_slots, n, self.cache_size)
-        self.usage[self.active_slots : n] = 0
-        self.active_slots = n
+        targets = [n] if isinstance(n, int) else list(n)
+        assert len(targets) == len(self.pool_sizes)
+        for p, (target, old, cap) in enumerate(zip(targets, self.pool_active_slots, self.pool_sizes)):
+            assert old <= target <= cap, (p, old, target, cap)
+            if target > old:
+                self._pool_usage[p][old:target] = 0
+                self.pool_active_slots[p] = target
+        self.active_slots = sum(self.pool_active_slots)
 
     def reset_stats(self) -> None:
         self.prefill_hit_rows = 0
@@ -2151,7 +2474,7 @@ class OffloadMoeCache:
         if self.pooled:
             if self._pending_whole_layer:
                 raise RuntimeError("materialize_layer reloads a whole layer from host; VRAM-only experts have no host copy")
-            self._exchange(self.evict_slots, self.src_indices, self.num_indices, layer_id * self.num_experts,
+            self._exchange(self.evict_slots, self.src_indices, self.num_indices, layer_id,
                            planned=self._pending_planned)
             return
         if layer_id in self._unpinned_layers:

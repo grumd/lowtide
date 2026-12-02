@@ -1,8 +1,10 @@
 // The ggml-base symbols and lookup tables that the vendored ggml-cpu quant kernels reference, and the row kernel of each weight type.
 
 #include "cpu_kernels.h"
+#include "avx512_quants.h"
 
 #include "ggml-impl.h"
+#include "ggml-quants.h"
 #include "ggml-cpu/ggml-cpu-impl.h"
 #include "ggml-cpu/quants.h"
 #include "ggml-cpu/simd-mappings.h"
@@ -155,6 +157,66 @@ void ft_ggml_cpu_init(void) {
     }
 }
 
+static void f32_to_float_row(const void * x, float * y, int64_t k) { memcpy(y, x, (size_t) k * sizeof(float)); }
+
+static void f16_to_float_row(const void * x, float * y, int64_t k) {
+    const ggml_fp16_t * src = (const ggml_fp16_t *) x;
+    for (int64_t i = 0; i < k; ++i) y[i] = GGML_CPU_FP16_TO_FP32(src[i]);
+}
+
+static void bf16_to_float_row(const void * x, float * y, int64_t k) {
+    const ggml_bf16_t * src = (const ggml_bf16_t *) x;
+    for (int64_t i = 0; i < k; ++i) y[i] = GGML_BF16_TO_FP32(src[i]);
+}
+
+static void bf16_to_bf16_row(const void * x, uint16_t * y, int64_t k) { memcpy(y, x, (size_t) k * sizeof(uint16_t)); }
+
+static const ft_ggml_to_float_t k_dequant[GGML_TYPE_COUNT] = {
+    [GGML_TYPE_F32] = f32_to_float_row,
+    [GGML_TYPE_F16] = f16_to_float_row,
+    [GGML_TYPE_BF16] = bf16_to_float_row,
+    [GGML_TYPE_Q1_0] = (ft_ggml_to_float_t) dequantize_row_q1_0,
+    [GGML_TYPE_Q2_0] = (ft_ggml_to_float_t) dequantize_row_q2_0,
+    [GGML_TYPE_Q4_0] = (ft_ggml_to_float_t) dequantize_row_q4_0,
+    [GGML_TYPE_Q4_1] = (ft_ggml_to_float_t) dequantize_row_q4_1,
+    [GGML_TYPE_Q5_0] = (ft_ggml_to_float_t) dequantize_row_q5_0,
+    [GGML_TYPE_Q5_1] = (ft_ggml_to_float_t) dequantize_row_q5_1,
+    [GGML_TYPE_Q8_0] = (ft_ggml_to_float_t) dequantize_row_q8_0,
+    [GGML_TYPE_MXFP4] = (ft_ggml_to_float_t) dequantize_row_mxfp4,
+    [GGML_TYPE_NVFP4] = (ft_ggml_to_float_t) dequantize_row_nvfp4,
+    [GGML_TYPE_Q2_K] = (ft_ggml_to_float_t) dequantize_row_q2_K,
+    [GGML_TYPE_Q3_K] = (ft_ggml_to_float_t) dequantize_row_q3_K,
+    [GGML_TYPE_Q4_K] = (ft_ggml_to_float_t) dequantize_row_q4_K,
+    [GGML_TYPE_Q5_K] = (ft_ggml_to_float_t) dequantize_row_q5_K,
+    [GGML_TYPE_Q6_K] = (ft_ggml_to_float_t) dequantize_row_q6_K,
+    [GGML_TYPE_TQ1_0] = (ft_ggml_to_float_t) dequantize_row_tq1_0,
+    [GGML_TYPE_TQ2_0] = (ft_ggml_to_float_t) dequantize_row_tq2_0,
+    [GGML_TYPE_IQ2_XXS] = (ft_ggml_to_float_t) dequantize_row_iq2_xxs,
+    [GGML_TYPE_IQ2_XS] = (ft_ggml_to_float_t) dequantize_row_iq2_xs,
+    [GGML_TYPE_IQ2_S] = (ft_ggml_to_float_t) dequantize_row_iq2_s,
+    [GGML_TYPE_IQ3_XXS] = (ft_ggml_to_float_t) dequantize_row_iq3_xxs,
+    [GGML_TYPE_IQ3_S] = (ft_ggml_to_float_t) dequantize_row_iq3_s,
+    [GGML_TYPE_IQ1_S] = (ft_ggml_to_float_t) dequantize_row_iq1_s,
+    [GGML_TYPE_IQ1_M] = (ft_ggml_to_float_t) dequantize_row_iq1_m,
+    [GGML_TYPE_IQ4_NL] = (ft_ggml_to_float_t) dequantize_row_iq4_nl,
+    [GGML_TYPE_IQ4_XS] = (ft_ggml_to_float_t) dequantize_row_iq4_xs,
+};
+
+static const ft_ggml_to_bf16_t k_dequant_bf16[GGML_TYPE_COUNT] = {
+    [GGML_TYPE_BF16] = bf16_to_bf16_row,
+#ifdef FT_HAS_AVX512_BF16_DEQUANT
+    [GGML_TYPE_Q2_0] = ft_dequant_q2_0_bf16_avx512,
+    [GGML_TYPE_IQ2_XXS] = ft_dequant_iq2_xxs_bf16_avx512,
+    [GGML_TYPE_IQ3_XXS] = ft_dequant_iq3_xxs_bf16_avx512,
+    [GGML_TYPE_IQ3_S] = ft_dequant_iq3_s_bf16_avx512,
+    [GGML_TYPE_Q5_1] = ft_dequant_q5_1_bf16_avx512,
+    [GGML_TYPE_Q5_K] = ft_dequant_q5_K_bf16_avx512,
+    [GGML_TYPE_Q8_0] = ft_dequant_q8_0_bf16_avx512,
+    [GGML_TYPE_IQ4_NL] = ft_dequant_iq4_nl_bf16_avx512,
+    [GGML_TYPE_Q4_0] = ft_dequant_q4_0_bf16_avx512,
+#endif
+};
+
 int ft_ggml_cpu_row_kernel(int type, int64_t k, struct ft_ggml_row_kernel * out) {
     if (!known_type(type) || k_dots[type].vec_dot == NULL) {
         return FT_GGML_NO_KERNEL;
@@ -163,8 +225,18 @@ int ft_ggml_cpu_row_kernel(int type, int64_t k, struct ft_ggml_row_kernel * out)
     if (k % k_types[type].blck_size != 0 || k % k_types[act].blck_size != 0) {
         return FT_GGML_PARTIAL_BLOCK;
     }
-    out->vec_dot = k_dots[type].vec_dot;
+    ft_ggml_vec_dot_t dot = k_dots[type].vec_dot;
+#ifdef FT_HAS_AVX512_VNNI_QUANTS
+    if (type == GGML_TYPE_Q2_0) {
+        dot = ft_vec_dot_q2_0_q8_0_avx512;
+    } else if (type == GGML_TYPE_IQ2_XXS) {
+        dot = ft_vec_dot_iq2_xxs_q8_K_avx512;
+    }
+#endif
+    out->vec_dot = dot;
     out->from_float = act_quantizer(act);
+    out->to_float = k_dequant[type];
+    out->to_bf16 = k_dequant_bf16[type];
     out->act_type = act;
     out->row_bytes = ggml_row_size((enum ggml_type) type, k);
     out->act_row_bytes = ggml_row_size((enum ggml_type) act, k);

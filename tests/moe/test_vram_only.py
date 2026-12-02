@@ -624,3 +624,135 @@ def test_whole_layer_reloads_are_refused():
         cache.copy_missing()
     with pytest.raises(RuntimeError, match="VRAM"):
         cache.rebuild(CAP)
+
+
+@CUDA
+def test_multi_pool_non_4kb_aligned_host_cells():
+    """Multi-pool --moe-vram-only with ElasticVram (_per_pool_banks) and non-4KB-aligned rows."""
+    import numpy as np
+    from freetoken.engine.elastic import ElasticVram
+    from freetoken.layers.quantization.moe.base import BankSpec
+    from freetoken.moe.host_banks import HostPool, PinPipeline
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    # Pool 0: layers [0, 1], row_bytes = 4112 (not % 4096 == 0, >= 4096)
+    # Pool 1: layers [2, 3], row_bytes = 8208 (not % 4096 == 0, >= 4096)
+    E_mp = 8
+    shapes = [(4112,), (8208,)]
+    pool_caps = [16, 16]
+    pool_of_layer = [0, 0, 1, 1]
+    layer_layouts = [
+        {"gate_up": BankSpec(shapes[0], torch.uint8), "down": BankSpec((2064,), torch.uint8)},
+        {"gate_up": BankSpec(shapes[0], torch.uint8), "down": BankSpec((2064,), torch.uint8)},
+        {"gate_up": BankSpec(shapes[1], torch.uint8), "down": BankSpec((4112,), torch.uint8)},
+        {"gate_up": BankSpec(shapes[1], torch.uint8), "down": BankSpec((4112,), torch.uint8)},
+    ]
+    hp0 = {"gate_up": HostPool(2, (E_mp, 4112), torch.uint8, pad_to_page=True), "down": HostPool(2, (E_mp, 2064), torch.uint8, pad_to_page=True)}
+    hp1 = {"gate_up": HostPool(2, (E_mp, 8208), torch.uint8, pad_to_page=True), "down": HostPool(2, (E_mp, 4112), torch.uint8, pad_to_page=True)}
+    assert hp0["gate_up"].releasable and hp0["gate_up"].cell_stride == 8192
+    assert not hp0["down"].releasable and hp0["down"].cell_stride == 2064
+    assert hp1["gate_up"].releasable and hp1["gate_up"].cell_stride == 12288
+    assert hp1["down"].releasable and hp1["down"].cell_stride == 8192
+
+    rng = np.random.default_rng(314)
+    truth_gu = [torch.from_numpy(rng.integers(0, 256, (E_mp, shapes[pool_of_layer[l]][0]), dtype=np.uint8)) for l in range(4)]
+    truth_dn = [torch.from_numpy(rng.integers(0, 256, (E_mp, 2064 if l < 2 else 4112), dtype=np.uint8)) for l in range(4)]
+    sources = {"gate_up": [], "down": []}
+    with PinPipeline() as pins:
+        for l in range(4):
+            hp = hp0 if l < 2 else hp1
+            loc = l % 2
+            host = {r: hp[r].layers[loc] for r in ("gate_up", "down")}
+            host["gate_up"].tensor.copy_(truth_gu[l])
+            host["down"].tensor.copy_(truth_dn[l])
+            pins(l, host)
+            sources["gate_up"].append(host["gate_up"].tensor)
+            sources["down"].append(host["down"].tensor)
+
+    el = ElasticVram(
+        dev, min_pages=1, step_pages=1, floor_slots=24, cap_slots=32, cap_pages=2,
+        lend_after=0, prefill_min_tokens=1, prefill_max_tokens=1, prefill_bytes_per_token=0,
+        pool_floors=[12, 12], pool_caps=pool_caps, pool_weights=[1.0, 1.0],
+    )
+    cache = OffloadMoeCache(
+        num_layers=4, num_experts=E_mp, cache_size=32, device=dev,
+        prefill_overlap=True, prefill_hit_d2d=True, quant_format="gguf",
+        layer_layouts=layer_layouts, pool_of_layer=pool_of_layer, pool_sizes=pool_caps,
+        bank_alloc=el.bank, active_slots=el.pool_slots,
+    )
+    cache._elastic = el
+    el.cache = cache
+    el.pool.create(12)  # room for pool banks + on-demand prefill staging chunks
+    cache.set_bank_sources(sources, layer_tags=[("ggml", "Q4_0", "Q4_0")] * 2 + [("ggml", "Q6_K", "Q6_K")] * 2)
+    cache.use_host_cells([hp0, hp1])
+    seeded = cache.seed_vram_only()
+    assert seeded == sum(el.pool_slots) and cache.vram_only == sum(el.pool_slots)
+    assert all(hc._cell_out.sum() > 0 for hc in cache._pool_host_cells)
+
+    # Immediately after seeding (with fenced inactive slots act_p < cap_p), ensure_experts_capped
+    # + copy_missing + demote_fetched on pool 1 must pick distinct active slots and keep fences intact.
+    from freetoken.moe.offload_cache import FENCE_USAGE
+    cap_ids = torch.arange(E_mp, dtype=torch.int32, device=dev).unsqueeze(0)
+    cache.ensure_experts_capped(2, cap_ids, 0.5, torch.ones_like(cap_ids, dtype=torch.int64))
+    cache.copy_missing()
+    cache.demote_fetched()
+    n_cap = int(cache.num_indices[0])
+    assert n_cap > 0
+    evicted_cap = cache.evict_slots[:n_cap].tolist()
+    assert len(set(evicted_cap)) == n_cap
+    assert all(0 <= s < el.pool_slots[1] for s in evicted_cap)
+    for q in range(len(pool_caps)):
+        assert bool((cache._pool_usage[q][el.pool_slots[q]:] == FENCE_USAGE).all())
+
+    # Decode across both pools (triggers swaps & spare cells)
+    g = torch.Generator(device=dev).manual_seed(77)
+    for _ in range(40):
+        for l in range(4):
+            ids = torch.randperm(E_mp, generator=g, device=dev)[:4].to(torch.int32).unsqueeze(0)
+            cache.ensure_experts(l, ids)
+            cache.copy_missing()
+            views = cache.pool_bank_views(l)
+            # Check slot payload matches truth
+            for slot, e_id in zip(ids[0].tolist(), cache._pool_id_of_slot[pool_of_layer[l]][ids[0]].tolist()):
+                assert e_id // E_mp == l
+                torch.testing.assert_close(views[0][slot].cpu(), truth_gu[l][e_id % E_mp])
+                torch.testing.assert_close(views[1][slot].cpu(), truth_dn[l][e_id % E_mp])
+
+    # Shrink both pools into VRAM-only range (stores VRAM-only experts back to host)
+    cache.shrink_active([6, 6])
+    for l in range(4):
+        p = pool_of_layer[l]
+        views = cache.pool_bank_views(l)
+        id_of_slot = cache._pool_id_of_slot[p]
+        for slot in range(6):
+            gid = int(id_of_slot[slot])
+            if gid >= 0:
+                gl, ge = gid // E_mp, gid % E_mp
+                torch.testing.assert_close(views[0][slot].cpu(), truth_gu[gl][ge])
+                torch.testing.assert_close(views[1][slot].cpu(), truth_dn[gl][ge])
+
+    # With active=6 < E_mp=8 and cap=16 (fenced slots 6..15), requesting all 8 experts with
+    # fetch_fraction=1.0 must bound fetches to evictable active slots and preserve fences/host cells.
+    over_ids = torch.arange(E_mp, dtype=torch.int32, device=dev).unsqueeze(0)
+    cache.ensure_experts_capped(2, over_ids, 1.0, torch.ones_like(over_ids, dtype=torch.int64))
+    cache.copy_missing()
+    cache.demote_fetched()
+    n_over = int(cache.num_indices[0])
+    assert 0 < n_over <= 6
+    evicted_over = cache.evict_slots[:n_over].tolist()
+    assert len(set(evicted_over)) == n_over
+    assert all(0 <= s < 6 for s in evicted_over)
+    for q in range(len(pool_caps)):
+        assert bool((cache._pool_usage[q][6:] == FENCE_USAGE).all())
+
+    # Prefill streamed _prefetch_split reads misses from host cells + hits from pool
+    cache.begin_prefill()
+    for l in range(4):
+        sv = cache.wait_prefill_layer(l)
+        torch.testing.assert_close(sv[0].cpu(), truth_gu[l])
+        torch.testing.assert_close(sv[1].cpu(), truth_dn[l])
+        cache.release_prefill_layer(l)
+    cache.settle_host_cells()
+    while cache.settle_step():
+        pass
+

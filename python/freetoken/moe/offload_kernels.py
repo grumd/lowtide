@@ -50,9 +50,24 @@ def ensure_experts(cache, layer_id: int, expert_ids: torch.Tensor) -> bool:
     k = expert_ids.numel()
     id_of_slot, usage = cache.pool_state(layer_id)
     stats = cache.lru_stats[layer_id] if cache.collect_stats else None
+    if cache.expert_parallel:
+        assert expert_ids.dtype == torch.int32 and expert_ids.is_contiguous()
+        pool_size = id_of_slot.numel()
+        chunk = min(triton.next_power_of_2(pool_size), _HYBRID_EVICT_CHUNK)
+        block_k = triton.next_power_of_2(max(1, k))
+        _ensure_experts_masked_kernel[(1,)](
+            expert_ids, cache.slot_for_id.view(-1), id_of_slot, usage, cache.step,
+            cache.src_indices, cache.evict_slots, cache.num_indices, stats,
+            k, pool_size, layer_id * cache.num_experts,
+            BLOCK_K=block_k, CHUNK=chunk, SMALL=pool_size <= chunk,
+            COLLECT_STATS=stats is not None,
+            num_warps=_num_warps_for(max(block_k, chunk)),
+        )
+        return False
+    pool_size = id_of_slot.numel()
     # flashlib routes a very large cache with a narrow query to its streaming kernel; that
     # shape keeps the two launches
-    if not cache.pooled or (cache.cache_size >= _STREAMING_THRESHOLD and k <= _STREAMING_MAX_K):
+    if not cache.pooled or (pool_size >= _STREAMING_THRESHOLD and k <= _STREAMING_MAX_K):
         lru_ensure(
             expert_ids,
             cache.slot_for_id.view(-1),
@@ -68,13 +83,15 @@ def ensure_experts(cache, layer_id: int, expert_ids: torch.Tensor) -> bool:
         )
         return False
     assert expert_ids.dtype == torch.int32 and expert_ids.is_contiguous()
-    block_c = triton.next_power_of_2(cache.cache_size)
+    hc = cache._host_cells(layer_id)
+    pool_base = hc.local_layer[layer_id] * cache.num_experts
+    block_c = triton.next_power_of_2(pool_size)
     _ensure_planned_kernel[(1,)](
-        expert_ids, cache.slot_for_id.view(-1), cache.id_of_slot, cache.usage, cache.step,
+        expert_ids, cache.slot_for_id.view(-1), id_of_slot, usage, cache.step,
         cache.src_indices, cache.evict_slots, cache.num_indices, stats,
-        cache.host_row, cache.vram_only_owner, cache.vram_only_span, cache.cell_free,
-        cache.spare_cells, cache.xfer_rows, cache.xfer_store_rows, cache.xfer_write_back, cache.xfer_counts,
-        k, cache.cache_size, layer_id * cache.num_experts,
+        hc.host_row, hc.vram_only_owner, hc.vram_only_span, hc.cell_free,
+        hc.spare_cells, cache.xfer_rows, cache.xfer_store_rows, cache.xfer_write_back, hc.xfer_counts,
+        k, pool_size, layer_id * cache.num_experts, pool_base,
         BLOCK_K=triton.next_power_of_2(k),
         BLOCK_C=block_c,
         BLOCK=triton.next_power_of_2(cache.num_experts),
@@ -138,30 +155,36 @@ def ensure_experts_split(cache, layer_id: int, expert_ids: torch.Tensor, topk_we
     ``expert_ids`` becomes slot ids, -1 for a CPU route. The same launch writes the CPU's inputs straight into its pinned buffers ``io``: ``x``, the
     expert id of every CPU route (-1 elsewhere) and the routing weights. A per-layer credit carries
     the fractional share across steps, so the long-run fetched share is exact."""
-    assert len(cache.pool_sizes) == 1, "CPU-assisted decode needs one slot pool"
+    id_of_slot, usage = cache.pool_state(layer_id)
+    num_slots = id_of_slot.numel()
     T = x.shape[0]
     R = expert_ids.numel()
     H = x.shape[1]
-    # without host cells the plan arguments are never read (HOST_ROWS compiles them out)
-    plan = (
-        (cache.host_row, cache.vram_only_owner, cache.vram_only_span, cache.cell_free, cache.spare_cells,
-         cache.xfer_rows, cache.xfer_store_rows, cache.xfer_write_back, cache.xfer_counts)
-        if cache.pooled else (cache.slot_for_id,) * 9
-    )
+    if cache.pooled:
+        hc = cache._host_cells(layer_id)
+        pool_base = hc.local_layer[layer_id] * cache.num_experts
+        plan = (
+            hc.host_row, hc.vram_only_owner, hc.vram_only_span, hc.cell_free, hc.spare_cells,
+            cache.xfer_rows, cache.xfer_store_rows, cache.xfer_write_back, hc.xfer_counts,
+        )
+    else:
+        pool_base = 0
+        plan = (cache.slot_for_id,) * 9
+    chunk = min(_HYBRID_EVICT_CHUNK, triton.next_power_of_2(num_slots))
     _ensure_experts_split_kernel[(1,)](
         expert_ids, topk_weights, x, io["x"], io["ids"], io["w"],
-        cache.slot_for_id, cache.id_of_slot, cache.usage, cache.step,
+        cache.slot_for_id, id_of_slot, usage, cache.step,
         cache.evict_slots, cache.src_indices, cache.num_indices,
         cache.expert_recency, cache.fetch_credit, cache.split_stats,
         frac_q16, *plan,
-        layer_id, R, x.stride(0), topk_weights.stride(0),
+        layer_id, pool_base, R, x.stride(0), topk_weights.stride(0), num_slots,
         H=H, TOKENS=T, TOP_K=R // T, HOST_ROWS=cache.pooled,
-        num_experts=cache.num_experts, cache_size=cache.cache_size,
+        num_experts=cache.num_experts,
         BLOCK_E=triton.next_power_of_2(cache.num_experts),
-        BLOCK_C=triton.next_power_of_2(cache.cache_size),
+        CHUNK=chunk, SMALL=num_slots <= chunk,
         BLOCK_R=triton.next_power_of_2(R), BLOCK_H=triton.next_power_of_2(H),
         STATS=cache.collect_stats,
-        num_warps=8 if cache.cache_size >= 2048 else 4,
+        num_warps=8 if chunk >= 4096 else 4,
     )
 
 
@@ -186,9 +209,9 @@ def prefill_hit_compact(cache, layer_id: int) -> None:
     )
 
 
-def plan_exchange(cache, slots: torch.Tensor, ids: torch.Tensor, num: torch.Tensor, id_base: int) -> None:
+def plan_exchange(cache, slots: torch.Tensor, ids: torch.Tensor, num: torch.Tensor, pool_base: int, *, pool_id: int = 0) -> None:
     """Host side of a staged fetch (``OffloadMoeCache.use_host_cells``): look up the host cell
-    of each expert ``id_base + ids[i]`` about to enter ``slots[i]`` (-> ``xfer_rows``) and decide
+    of each expert ``pool_base + ids[i]`` about to enter ``slots[i]`` (-> ``xfer_rows``) and decide
     where the slot's resident goes if it has no host copy (-> ``xfer_store_rows``,
     ``xfer_write_back``): to a spare cell while there are some, and the incoming expert keeps
     its own; otherwise to the incoming expert's cell, which then is VRAM-only in its place.
@@ -196,16 +219,17 @@ def plan_exchange(cache, slots: torch.Tensor, ids: torch.Tensor, num: torch.Tens
     except while the cache is being seeded (``vram_only_span[2]``), when it gives it up to
     ``cell_free``. One launch, no host sync; at most ``num_experts`` entries, of distinct
     experts and slots. Decode's ensure kernels do this in their own launch."""
+    hc = cache._pool_host_cells[pool_id]
     _plan_exchange_kernel[(1,)](
-        slots, ids, num, cache.host_row, cache.vram_only_owner, cache.vram_only_span, cache.cell_free,
-        cache.spare_cells, cache.xfer_rows, cache.xfer_store_rows, cache.xfer_write_back, cache.xfer_counts,
-        id_base,
+        slots, ids, num, hc.host_row, hc.vram_only_owner, hc.vram_only_span, hc.cell_free,
+        hc.spare_cells, cache.xfer_rows, cache.xfer_store_rows, cache.xfer_write_back, hc.xfer_counts,
+        pool_base,
         BLOCK=triton.next_power_of_2(cache.num_experts),
     )
 
 
 def materialize_layer(cache, layer_id: int) -> None:
-    if len(cache.pool_sizes) == 1:
+    if len(cache.pool_sizes) == 1 and not cache._per_pool_banks:
         _materialize_layer_gpu(cache, layer_id)
         return
     # staging buffer 0 may overlap several pools, so it only holds the layer for this forward and registers nothing
@@ -467,11 +491,25 @@ def _ensure_experts_hybrid_kernel(
             )
             max_fetch = tl.where(cost_lo <= cost_hi, lo, lo + 1)
     is_hit = is_active & (slot >= 0)
-    # a pool smaller than num_experts may hold fewer free slots than misses
-    num_fetch = tl.minimum(tl.minimum(num_missing, tl.minimum(max_fetch, fetch_cap)), cache_size - tl.sum(is_hit.to(tl.int32)))
+    tl.store(usage_ptr + slot, step, mask=is_hit)
+    # Count active, non-hit slots (usage < step excludes both this step's hits and FENCE_USAGE
+    # inactive elastic slots) so num_fetch never evicts a hit or writes an unmapped slot.
+    off_k = tl.arange(0, CHUNK)
+    tl.debug_barrier()  # the scan below must see the hit stamps
+    if SMALL:
+        c_mask = off_k < cache_size
+        u_reg = tl.load(usage_ptr + off_k, mask=c_mask, other=9223372036854775807).to(tl.int64)
+        evictable = tl.sum(((u_reg < step) & c_mask).to(tl.int32))
+        u_reg = tl.where((u_reg >= step) | (~c_mask), 9223372036854775807, u_reg)
+    else:
+        evictable = tl.full((), 0, tl.int32)
+        for c0 in tl.range(0, cache_size, CHUNK):
+            offs = c0 + off_k
+            uu = tl.load(usage_ptr + offs, mask=offs < cache_size, other=9223372036854775807).to(tl.int64)
+            evictable += tl.sum(((uu < step) & (offs < cache_size)).to(tl.int32))
+    num_fetch = tl.minimum(tl.minimum(num_missing, tl.minimum(max_fetch, fetch_cap)), evictable)
     tl.store(num_missing_full_ptr, num_missing.to(tl.int64))
     tl.store(num_indices_ptr, num_fetch.to(tl.int64))
-    tl.store(usage_ptr + slot, step, mask=is_hit)
 
     # Fetch-selection priority: encode (recency desc, id asc) into one strictly-ordered
     # score so argmax has no ties (rec deltas are multiples of num_experts; the id term
@@ -486,20 +524,17 @@ def _ensure_experts_hybrid_kernel(
 
     # ---- Phase 2: evict victims by argmin(usage), only for the capped fetches ----
     if num_fetch > 0:
-        off_k = tl.arange(0, CHUNK)
-        tl.debug_barrier()  # the scan below must see the hit stamps
-        if SMALL:
-            u_reg = tl.load(usage_ptr + off_k, mask=off_k < cache_size, other=9223372036854775807).to(tl.int64)
         for i in tl.range(num_fetch):
             if SMALL:
                 victim = tl.argmin(u_reg, axis=0).to(tl.int32)
-                u_reg = tl.where(off_k == victim, step, u_reg)
+                u_reg = tl.where(off_k == victim, 9223372036854775807, u_reg)
             else:
                 best_u = tl.full((), 9223372036854775807, tl.int64)
                 best_s = tl.full((), 0, tl.int32)
                 for c0 in tl.range(0, cache_size, CHUNK):
                     offs = c0 + off_k
                     uu = tl.load(usage_ptr + offs, mask=offs < cache_size, other=9223372036854775807).to(tl.int64)
+                    uu = tl.where(uu >= step, 9223372036854775807, uu)
                     cmin = tl.min(uu, axis=0)
                     carg = (tl.argmin(uu, axis=0) + c0).to(tl.int32)
                     take = cmin < best_u
@@ -525,11 +560,13 @@ def _ensure_experts_hybrid_kernel(
     # ---- Phase 3: rewrite expert_ids -> slot id (hit/fetched) or -1 (overflow -> CPU) ----
     for i in tl.range(num_active):
         e = tl.load(expert_ids_ptr + i)
-        s = tl.load(slot_for_id_ptr + base + e)
+        valid = e >= 0
+        s = tl.load(slot_for_id_ptr + base + tl.where(valid, e, 0))
+        s = tl.where(valid, s, -1)
         # every warp loads e, one thread stores below; a warp that loads after that store indexes with a slot id
         tl.debug_barrier()
-        on_gpu = s >= 0
-        tl.store(cpu_ids_ptr + i, tl.where(on_gpu, -1, e))
+        on_gpu = valid & (s >= 0)
+        tl.store(cpu_ids_ptr + i, tl.where(valid & (~on_gpu), e, -1))
         tl.store(gpu_w_ptr + i, tl.where(on_gpu, tl.load(weights_ptr + i), 0.0))
         if CLAMP:
             s = tl.maximum(s, 0)
@@ -637,12 +674,12 @@ def _plan_exchange_kernel(
               rows_ptr, store_rows_ptr, wb_ptr, counts_ptr, id_base, BLOCK)
 
 
-@triton.jit(do_not_specialize=["K", "num_cached", "id_base"])
+@triton.jit(do_not_specialize=["K", "num_cached", "id_base", "pool_base", "id_of_slot_ptr", "usage_ptr"])
 def _ensure_planned_kernel(
     query_ptr, slot_of_id_ptr, id_of_slot_ptr, usage_ptr, step_ptr,
     src_ptr, dst_ptr, num_ptr, stats_ptr,
     host_row_ptr, owner_ptr, span_ptr, free_ptr, spare_ptr, rows_ptr, store_rows_ptr, wb_ptr, counts_ptr,
-    K, num_cached, id_base,
+    K, num_cached, id_base, pool_base,
     BLOCK_K: tl.constexpr, BLOCK_C: tl.constexpr, BLOCK: tl.constexpr,
     USAGE_MAX: tl.constexpr, COLLECT_STATS: tl.constexpr,
 ):
@@ -657,24 +694,92 @@ def _ensure_planned_kernel(
     n = tl.load(num_ptr)
     if n > 0:
         _plan(dst_ptr, src_ptr, n, host_row_ptr, owner_ptr, span_ptr, free_ptr, spare_ptr,
-              rows_ptr, store_rows_ptr, wb_ptr, counts_ptr, id_base, BLOCK)
+              rows_ptr, store_rows_ptr, wb_ptr, counts_ptr, pool_base, BLOCK)
 
 
 _I64_MAX = tl.constexpr(9223372036854775807)
 _I64_MIN = tl.constexpr(-1152921504606846976)
 
 
-@triton.jit(do_not_specialize=["layer_id", "num_active", "x_stride", "w_stride"])
+@triton.jit(do_not_specialize=["K", "num_cached", "id_base", "id_of_slot_ptr", "usage_ptr"])
+def _ensure_experts_masked_kernel(
+    query_ptr, slot_of_id_ptr, id_of_slot_ptr, usage_ptr, step_ptr,
+    src_ptr, dst_ptr, num_ptr, stats_ptr,
+    K, num_cached, id_base,
+    BLOCK_K: tl.constexpr, CHUNK: tl.constexpr, SMALL: tl.constexpr,
+    COLLECT_STATS: tl.constexpr,
+):
+    """Negative-safe LRU ensure kernel for EP where non-local expert ids are -1."""
+    step = tl.load(step_ptr) + 1
+    tl.store(step_ptr, step)
+    off_k = tl.arange(0, BLOCK_K)
+    k_mask = off_k < K
+    q = tl.load(query_ptr + off_k, mask=k_mask, other=-1)
+    valid = k_mask & (q >= 0)
+    safe_q = tl.where(valid, q, 0)
+    slot = tl.load(slot_of_id_ptr + id_base + safe_q, mask=valid, other=-1)
+    is_dup = tl.sum(((q[:, None] == q[None, :]) & (off_k[:, None] > off_k[None, :]) & valid[:, None] & valid[None, :]).to(tl.int32), axis=1) > 0
+    is_hit = valid & (slot >= 0)
+    is_miss = valid & (~is_dup) & (slot < 0)
+    tl.store(usage_ptr + slot, step, mask=is_hit)
+    num_miss = tl.sum(is_miss.to(tl.int32))
+    tl.store(num_ptr, num_miss.to(tl.int64))
+    if num_miss > 0:
+        miss_rank = tl.cumsum(is_miss.to(tl.int32), axis=0) - 1
+        off_c = tl.arange(0, CHUNK)
+        tl.debug_barrier()
+        if SMALL:
+            c_mask = off_c < num_cached
+            u = tl.load(usage_ptr + off_c, mask=c_mask, other=_I64_MAX).to(tl.int64)
+            u = tl.where((u == step) | (~c_mask), _I64_MAX, u)
+        for i in tl.range(num_miss):
+            if SMALL:
+                victim = tl.argmin(u, axis=0).to(tl.int32)
+                u = tl.where(off_c == victim, _I64_MAX, u)
+            else:
+                best_u = tl.full((), _I64_MAX, tl.int64)
+                best_s = tl.full((), 0, tl.int32)
+                for c0 in tl.range(0, num_cached, CHUNK):
+                    offs = c0 + off_c
+                    uu = tl.load(usage_ptr + offs, mask=offs < num_cached, other=_I64_MAX).to(tl.int64)
+                    uu = tl.where(uu == step, _I64_MAX, uu)
+                    cmin = tl.min(uu, axis=0)
+                    carg = (tl.argmin(uu, axis=0) + c0).to(tl.int32)
+                    take = cmin < best_u
+                    best_s = tl.where(take, carg, best_s)
+                    best_u = tl.where(take, cmin, best_u)
+                victim = best_s
+            old_id = tl.load(id_of_slot_ptr + victim)
+            if old_id >= 0:
+                tl.store(slot_of_id_ptr + old_id, -1)
+            e = tl.sum(tl.where(is_miss & (miss_rank == i), q, 0))
+            tl.store(id_of_slot_ptr + victim, id_base + e)
+            tl.store(slot_of_id_ptr + id_base + e, victim)
+            tl.store(usage_ptr + victim, step)
+            tl.store(dst_ptr + i, victim)
+            tl.store(src_ptr + i, e)
+            if not SMALL:
+                tl.debug_barrier()
+    tl.debug_barrier()
+    new_slot = tl.load(slot_of_id_ptr + id_base + safe_q, mask=valid, other=-1)
+    tl.store(query_ptr + off_k, tl.where(valid, new_slot, -1), mask=k_mask)
+    if COLLECT_STATS:
+        tl.store(stats_ptr + 0, tl.load(stats_ptr + 0) + tl.sum(valid.to(tl.int64)))
+        tl.store(stats_ptr + 1, tl.load(stats_ptr + 1) + num_miss.to(tl.int64))
+        tl.store(stats_ptr + 2, tl.load(stats_ptr + 2) + 1)
+
+
+@triton.jit(do_not_specialize=["layer_id", "pool_base", "num_active", "x_stride", "w_stride", "cache_size", "id_of_slot_ptr", "usage_ptr"])
 def _ensure_experts_split_kernel(
     ids_ptr, w_ptr, x_ptr, hx_ptr, hids_ptr, hw_ptr,
     slot_for_id_ptr, id_of_slot_ptr, usage_ptr, step_ptr,
     evict_slots_ptr, src_indices_ptr, num_indices_ptr,
     recency_ptr, credit_ptr, stats_ptr,
     frac_ptr, host_row_ptr, owner_ptr, span_ptr, free_ptr, spare_ptr, rows_ptr, store_rows_ptr, wb_ptr,
-    counts_ptr, layer_id, num_active, x_stride, w_stride,
+    counts_ptr, layer_id, pool_base, num_active, x_stride, w_stride, cache_size,
     H: tl.constexpr, TOKENS: tl.constexpr, TOP_K: tl.constexpr, HOST_ROWS: tl.constexpr,
-    num_experts: tl.constexpr, cache_size: tl.constexpr,
-    BLOCK_E: tl.constexpr, BLOCK_C: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_H: tl.constexpr,
+    num_experts: tl.constexpr,
+    BLOCK_E: tl.constexpr, CHUNK: tl.constexpr, SMALL: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_H: tl.constexpr,
     STATS: tl.constexpr,
 ):
     """See :func:`ensure_experts_split`. The slot rewrite reads the slots from registers, never
@@ -688,14 +793,12 @@ def _ensure_experts_split_kernel(
     off_r = tl.arange(0, BLOCK_R)
     r_mask = off_r < num_active
     e_r = tl.load(ids_ptr + off_r, mask=r_mask, other=-1)
-    is_active = tl.max((e_r[:, None] == off_e[None, :]).to(tl.int32), axis=0) > 0
+    is_active = tl.max(((e_r[:, None] == off_e[None, :]) & r_mask[:, None]).to(tl.int32), axis=0) > 0
     slot = tl.load(slot_for_id_ptr + base + off_e, mask=e_mask, other=-1)
     is_missing = is_active & (slot == -1) & e_mask
     num_missing = tl.sum(is_missing.to(tl.int32))
     credit = tl.load(credit_ptr + layer_id) + num_missing.to(tl.int64) * tl.load(frac_ptr)
     num_fetch = tl.minimum(num_missing, (credit >> 16).to(tl.int32))
-    tl.store(credit_ptr + layer_id, credit - (num_fetch.to(tl.int64) << 16))
-    tl.store(num_indices_ptr, num_fetch.to(tl.int64))
     is_hit = is_active & (slot >= 0)
     tl.store(usage_ptr + slot, step, mask=is_hit)
 
@@ -705,18 +808,38 @@ def _ensure_experts_split_kernel(
     score = tl.where(is_missing, rec * num_experts + (num_experts - 1 - off_e), _I64_MIN).to(tl.int64)
     new_slot = slot
     if num_fetch > 0:
-        off_c = tl.arange(0, BLOCK_C)
-        c_mask = off_c < cache_size
-        oid = tl.load(id_of_slot_ptr + off_c, mask=c_mask, other=-1)
-        # the slots of this step's routed experts are exactly the ones stamped with ``step``
-        # above (the hits; misses have no slot yet): no victim among them, without comparing
-        # every slot's owner against every route (that loop grew with the verify window)
+        off_c = tl.arange(0, CHUNK)
         tl.debug_barrier()
-        u = tl.load(usage_ptr + off_c, mask=c_mask, other=_I64_MAX).to(tl.int64)
-        u = tl.where((u == step) | (~c_mask), _I64_MAX, u)
+        if SMALL:
+            c_mask = off_c < cache_size
+            u = tl.load(usage_ptr + off_c, mask=c_mask, other=_I64_MAX).to(tl.int64)
+            evictable = tl.sum(((u < step) & c_mask).to(tl.int32))
+            u = tl.where((u >= step) | (~c_mask), _I64_MAX, u)
+        else:
+            evictable = tl.full((), 0, tl.int32)
+            for c0 in tl.range(0, cache_size, CHUNK):
+                offs = c0 + off_c
+                uu = tl.load(usage_ptr + offs, mask=offs < cache_size, other=_I64_MAX).to(tl.int64)
+                evictable += tl.sum(((uu < step) & (offs < cache_size)).to(tl.int32))
+        num_fetch = tl.minimum(num_fetch, evictable)
         for i in tl.range(num_fetch):
-            victim = tl.argmin(u, axis=0).to(tl.int32)
-            old_id = tl.sum(tl.where(off_c == victim, oid, 0))
+            if SMALL:
+                victim = tl.argmin(u, axis=0).to(tl.int32)
+                u = tl.where(off_c == victim, _I64_MAX, u)
+            else:
+                best_u = tl.full((), _I64_MAX, tl.int64)
+                best_s = tl.full((), 0, tl.int32)
+                for c0 in tl.range(0, cache_size, CHUNK):
+                    offs = c0 + off_c
+                    uu = tl.load(usage_ptr + offs, mask=offs < cache_size, other=_I64_MAX).to(tl.int64)
+                    uu = tl.where(uu >= step, _I64_MAX, uu)
+                    cmin = tl.min(uu, axis=0)
+                    carg = (tl.argmin(uu, axis=0) + c0).to(tl.int32)
+                    take = cmin < best_u
+                    best_s = tl.where(take, carg, best_s)
+                    best_u = tl.where(take, cmin, best_u)
+                victim = best_s
+            old_id = tl.load(id_of_slot_ptr + victim)
             if old_id >= 0:
                 tl.store(slot_for_id_ptr + old_id, -1)
             e = tl.argmax(score, axis=0).to(tl.int32)
@@ -726,17 +849,21 @@ def _ensure_experts_split_kernel(
             tl.store(usage_ptr + victim, step)
             tl.store(evict_slots_ptr + i, victim)
             tl.store(src_indices_ptr + i, e)  # layer-local row
-            u = tl.where(off_c == victim, _I64_MAX, u)
             new_slot = tl.where(off_e == e, victim, new_slot)
+            if not SMALL:
+                tl.debug_barrier()
+    tl.store(credit_ptr + layer_id, credit - (num_fetch.to(tl.int64) << 16))
+    tl.store(num_indices_ptr, num_fetch.to(tl.int64))
 
     s_r = tl.sum(tl.where(e_r[:, None] == off_e[None, :], new_slot[None, :], 0), axis=1)
+    s_r = tl.where(r_mask & (e_r >= 0), s_r, -1)
     tl.store(ids_ptr + off_r, s_r, mask=r_mask)
+    on_cpu = r_mask & (e_r >= 0) & (s_r < 0)
     if HOST_ROWS:
         # the CPU reads a pooled host bank: its routes carry the pool row, not the expert id
-        on_cpu = r_mask & (s_r < 0)
-        tl.store(hids_ptr + off_r, tl.load(host_row_ptr + base + e_r, mask=on_cpu, other=-1), mask=r_mask)
+        tl.store(hids_ptr + off_r, tl.load(host_row_ptr + pool_base + tl.where(on_cpu, e_r, 0), mask=on_cpu, other=-1), mask=r_mask)
     else:
-        tl.store(hids_ptr + off_r, tl.where(s_r < 0, e_r, -1), mask=r_mask)
+        tl.store(hids_ptr + off_r, tl.where(on_cpu, e_r, -1), mask=r_mask)
     w_off = (off_r // TOP_K) * w_stride + off_r % TOP_K
     tl.store(hw_ptr + off_r, tl.load(w_ptr + w_off, mask=r_mask, other=0.0), mask=r_mask)
     off_h = tl.arange(0, BLOCK_H)
@@ -756,4 +883,4 @@ def _ensure_experts_split_kernel(
         tl.debug_barrier()
         if num_fetch > 0:
             _plan(evict_slots_ptr, src_indices_ptr, num_fetch, host_row_ptr, owner_ptr, span_ptr, free_ptr,
-                  spare_ptr, rows_ptr, store_rows_ptr, wb_ptr, counts_ptr, base, BLOCK_E)
+                  spare_ptr, rows_ptr, store_rows_ptr, wb_ptr, counts_ptr, pool_base, BLOCK_E)

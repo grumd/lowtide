@@ -35,6 +35,7 @@ class MoEConfig:
     strategy: str = "resident"
     decode_target: str = "gpu"
     dtype: torch.dtype = torch.bfloat16
+    expert_parallel: bool = False
 
     @classmethod
     def from_layer(cls, layer: Any, scheme: QuantScheme | None) -> "MoEConfig":
@@ -150,6 +151,8 @@ class MoEKernel(ABC):
     # Hybrid decode hands the GPU a route split with such holes; kernels without this get the holes
     # pointed at slot 0 with weight 0 (slot storage is zero-filled at allocation, so that is exact).
     supports_inactive_slots: ClassVar[bool] = False
+    # Whether TP > 1 shards experts (Expert Parallelism) rather than intermediate width.
+    expert_parallel: ClassVar[bool] = False
 
     def unusable_reason(self, cfg: MoEConfig) -> str | None:
         return None

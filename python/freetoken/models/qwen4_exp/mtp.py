@@ -54,33 +54,58 @@ if TYPE_CHECKING:
 
 
 class _StateDictExperts(MoELayer):
-    """bf16 routed experts declared as state-dict params, loaded with the rest of the in-model
-    MTP head (``tp_shard_key`` slices them per rank). FlashML's resident layers take their
-    experts through ``attach_resident_banks`` instead; ``finalize`` hands these params to that
-    same resident view, so ``routed_forward`` runs the one fused kernel either way."""
+    """bf16 or packed ggml routed experts declared as state-dict params, loaded with the rest of
+    the in-model MTP head (``tp_shard_key`` slices them per rank). FlashML's resident layers take
+    their experts through ``attach_resident_banks`` instead; ``finalize`` hands bf16 params to that
+    same resident view, or pins packed ggml banks with MMQ tail padding."""
 
     state_dict_experts = True  # Engine._load_weights leaves it out of the resident-bank load
 
-    def __init__(self, **kwargs) -> None:
+    def __init__(self, *, ggml_expert_types: tuple[int, int] | None = None, **kwargs) -> None:
         super().__init__(**kwargs)
+        self._ggml_expert_types = ggml_expert_types
+        self._ggml: tuple[torch.Tensor, int, torch.Tensor, int] | None = None
         i = self.quant_method.cfg.local_intermediate
-        self.gate_up_proj = torch.empty(self.num_experts, 2 * i, self.hidden_size)
-        self.down_proj = torch.empty(self.num_experts, self.hidden_size, i)
+        if ggml_expert_types is not None:
+            from freetoken.layers.quantization.ggml_types import row_bytes
+
+            gu_type, dn_type = ggml_expert_types
+            self.gate_up_proj = torch.empty(
+                self.num_experts, 2 * i, row_bytes(gu_type, self.hidden_size), dtype=torch.uint8
+            )
+            self.down_proj = torch.empty(
+                self.num_experts, self.hidden_size, row_bytes(dn_type, i), dtype=torch.uint8
+            )
+        else:
+            self.gate_up_proj = torch.empty(self.num_experts, 2 * i, self.hidden_size)
+            self.down_proj = torch.empty(self.num_experts, self.hidden_size, i)
 
     def finalize(self) -> None:
+        if self._ggml_expert_types is not None:
+            from freetoken.layers.quantization.ggml_types import mmq_tail_bytes
+            from freetoken.models.gguf.experts import _device_bank
+
+            gu_type, dn_type = self._ggml_expert_types
+            i = self.quant_method.cfg.local_intermediate
+            gu, dn = self.gate_up_proj, self.down_proj
+            # Ensure storage holds MMQ's tail padding (in case load_state_dict copied the tensor).
+            if gu.is_cuda and gu.untyped_storage().nbytes() < gu.nbytes + mmq_tail_bytes(gu_type, self.hidden_size):
+                padded = _device_bank(tuple(gu.shape), gu_type, self.hidden_size, torch.uint8, gu.device)
+                padded.copy_(gu)
+                self.gate_up_proj = gu = padded
+            if dn.is_cuda and dn.untyped_storage().nbytes() < dn.nbytes + mmq_tail_bytes(dn_type, i):
+                padded = _device_bank(tuple(dn.shape), dn_type, i, torch.uint8, dn.device)
+                padded.copy_(dn)
+                self.down_proj = dn = padded
+            self._ggml = (gu, gu_type, dn, dn_type)
+            return
         if self.gate_up_proj is not None:
             self._expert_banks = {"gate_up": self.gate_up_proj, "down": self.down_proj}
         super().finalize()
 
 
 class Qwen4ExpMTPMoE(BaseOP):
-    """The MTP block's MLP: BF16 stacked routed experts + gated shared expert.
-
-    Same module layout as ``Qwen4ExpMoE`` (identical state-dict keys), but the routed
-    experts are resident BF16 ``MoELayer`` tensors -- not the offload cache's NVFP4
-    banks -- so routing goes through ``fused_topk`` + ``routed_forward`` (which
-    all-reduces the row-parallel partial) instead of the global moe_backend.
-    """
+    """The MTP block's MLP: resident BF16, NVFP4, or packed GGUF routed experts + gated shared expert."""
 
     def __init__(self, config: ModelConfig) -> None:
         # The MTP head is unquantized even in NVFP4 checkpoints: hide dense_quant so
@@ -96,6 +121,7 @@ class Qwen4ExpMTPMoE(BaseOP):
             hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size,
             renormalize=config.norm_topk_prob,
+            ggml_expert_types=config.qwen4_args.mtp_ggml_expert_types,
         )
         self.gate = LinearReplicated(
             config.hidden_size, config.num_experts, has_bias=False
@@ -118,9 +144,30 @@ class Qwen4ExpMTPMoE(BaseOP):
         )
         if self._fp4 is not None:
             routed = self._fp4_routed(hidden_states, topk_weights, topk_ids)
+        elif getattr(self.experts, "_ggml_expert_types", None) is not None:
+            routed = self._ggml_routed(hidden_states, topk_weights, topk_ids)
         else:
             routed = self.experts.routed_forward(hidden_states, topk_weights, topk_ids, reduce=False)
         return self.experts._maybe_all_reduce(routed + shared).view(num_tokens, hidden_dim)
+
+    def _ggml_routed(self, x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor) -> torch.Tensor:
+        """Packed GGUF routed experts' TP partial via ggml MMVQ (draft steps) or MMQ (draft prefill)."""
+        from freetoken.kernel import ggml
+
+        if self.experts._ggml is None:
+            self.experts.finalize()
+        gu, gu_type, dn, dn_type = self.experts._ggml
+        ids = topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)
+        if x.shape[0] <= min(ggml.mmvq_max_tokens(gu_type), ggml.mmvq_max_tokens(dn_type)):
+            xq = ggml.quantize_q8_1(x)
+            inter = ggml.mul_mat_id_glu(gu, gu_type, x, ids, "swiglu", xq=xq)
+            y = ggml.mul_mat_id(dn, dn_type, inter, ids)
+        else:
+            gu_out = ggml.mul_mat_id(gu, gu_type, x, ids)
+            i_loc = gu_out.shape[-1] // 2
+            inter = torch.nn.functional.silu(gu_out[..., :i_loc]) * gu_out[..., i_loc:]
+            y = ggml.mul_mat_id(dn, dn_type, inter, ids)
+        return ggml.moe_weighted_sum(y, topk_weights)
 
     _fp4 = None
 

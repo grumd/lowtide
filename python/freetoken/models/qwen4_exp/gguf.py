@@ -12,10 +12,19 @@ from typing import TYPE_CHECKING, Iterator
 
 import torch
 
+from freetoken.distributed import get_tp_info
 from freetoken.layers.quantization.ggml_types import is_quantized
 from freetoken.models.gguf.mmproj import find_mmproj, log_mmproj
 from freetoken.models.gguf.reader import GgufTensorInfo, gguf_tensor_index
-from freetoken.models.gguf.tensors import check_scales, float_tensor, fused, matrix
+from freetoken.models.gguf.tensors import (
+    check_scales,
+    float_tensor,
+    fused,
+    matrix,
+    shard_cols,
+    shard_rows,
+    shard_tiled_cols,
+)
 from freetoken.models.qwen3_vl.gguf import gguf_mm_config, iter_mmproj_weights
 
 from .config import parse_config
@@ -180,6 +189,7 @@ def iter_gguf_weights(
     include_moe_experts: bool,
     include_non_moe: bool,
     include_vision: bool = True,
+    include_mtp: bool = True,
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """The dense state dict from the GGUF; the routed experts load as offload banks (``freetoken.models.gguf.experts``)."""
     if not include_non_moe:
@@ -193,6 +203,8 @@ def iter_gguf_weights(
     md = cached_load_hf_config(model_path).metadata
     g = config.linear_attention_group()
     hidden = config.hidden_size
+    tp = get_tp_info()
+    tp_rank, tp_size = tp.rank, tp.size
 
     def t(name: str) -> GgufTensorInfo:
         return index[name if name in index else f"{name}.weight"]
@@ -207,8 +219,8 @@ def iter_gguf_weights(
         yield from fused(f"{prefix}.input_mix_weight_up", [up], [matrix(up)], config.qwen4_args.hc_lowrank)
         yield f"{prefix}.hc_norm.weight", norm(f"{src}_norm")
 
-    yield from fused("model.embed_tokens", [t("token_embd")], [matrix(t("token_embd"))], hidden)
-    yield from fused("lm_head", [t("output")], [matrix(t("output"))], hidden)
+    yield from fused("model.embed_tokens", [t("token_embd")], [shard_rows(matrix(t("token_embd")), tp_rank, tp_size, pad=True)], hidden)
+    yield from fused("lm_head", [t("output")], [shard_rows(matrix(t("output")), tp_rank, tp_size, pad=True)], hidden)
     for proj, k in (("down", hidden * config.qwen4_args.hc_count), ("up", config.qwen4_args.hc_lowrank)):
         info = t(f"output_hc_{proj}")
         yield from fused(f"model.hyper_connection_mixer.input_mix_weight_{proj}", [info], [matrix(info)], k)
@@ -223,9 +235,13 @@ def iter_gguf_weights(
             qkv_rows = matrix(qkv)
             v_start = 2 * nk * dk
             qkv_rows = torch.cat([qkv_rows[:v_start], _untile(qkv_rows[v_start:], nk, g.value_head_dim)])
-            z_rows = _untile(matrix(gate), nk, g.value_head_dim)
+            if tp_size > 1:
+                seg = [nk * dk, nk * dk, g.num_value_heads * g.value_head_dim]
+                q_part, k_part, v_part = qkv_rows.split(seg, dim=0)
+                qkv_rows = torch.cat([shard_rows(p, tp_rank, tp_size) for p in (q_part, k_part, v_part)], dim=0)
+            z_rows = shard_rows(_untile(matrix(gate), nk, g.value_head_dim), tp_rank, tp_size)
             beta_info, alpha_info = t(f"{blk}.ssm_beta"), t(f"{blk}.ssm_alpha")
-            beta, alpha = (_untile(matrix(i), nk, 1) for i in (beta_info, alpha_info))
+            beta, alpha = (shard_rows(_untile(matrix(i), nk, 1), tp_rank, tp_size) for i in (beta_info, alpha_info))
             if is_quantized(qkv.ggml_type) or is_quantized(gate.ggml_type):
                 yield from fused(f"{la}.in_proj_qkvz", [qkv, gate], [qkv_rows, z_rows], hidden)
                 yield from fused(f"{la}.in_proj_ba", [beta_info, alpha_info], [beta, alpha], hidden)
@@ -233,17 +249,37 @@ def iter_gguf_weights(
                 yield from fused(f"{la}.in_proj", [qkv, gate, beta_info, alpha_info], [qkv_rows, z_rows, beta, alpha], hidden)
             conv = float_tensor(t(f"{blk}.ssm_conv1d")).float()
             conv = torch.cat([conv[:v_start], _untile(conv[v_start:], nk, g.value_head_dim)])
+            if tp_size > 1:
+                seg = [nk * dk, nk * dk, g.num_value_heads * g.value_head_dim]
+                conv = torch.cat([shard_rows(p, tp_rank, tp_size) for p in conv.split(seg, dim=0)], dim=0)
             yield f"{la}.conv1d.weight", conv.unsqueeze(1)
-            yield f"{la}.dt_bias", _untile(float_tensor(t(f"{blk}.ssm_dt.bias")).float(), nk, 1)
-            yield f"{la}.A_log", _untile(torch.log(-float_tensor(t(f"{blk}.ssm_a")).float()), nk, 1)
+            yield f"{la}.dt_bias", shard_rows(_untile(float_tensor(t(f"{blk}.ssm_dt.bias")).float(), nk, 1), tp_rank, tp_size)
+            yield f"{la}.A_log", shard_rows(_untile(torch.log(-float_tensor(t(f"{blk}.ssm_a")).float()), nk, 1), tp_rank, tp_size)
             yield f"{la}.norm.weight", float_tensor(t(f"{blk}.ssm_norm"))
-            yield from fused(f"{la}.out_proj", [t(f"{blk}.ssm_out")], [matrix(t(f"{blk}.ssm_out"))], g.num_value_heads * g.value_head_dim)
+            out_info = t(f"{blk}.ssm_out")
+            r = g.num_value_heads // nk
+            out_w, deq = shard_tiled_cols(out_info, r, nk * g.value_head_dim, tp_rank, tp_size)
+            if deq:
+                yield f"{la}.out_proj.weight", out_w
+            else:
+                yield from fused(f"{la}.out_proj", [out_info], [out_w], (g.num_value_heads // tp_size) * g.value_head_dim)
         else:
             sa = f"{pre}.self_attn"
-            parts = [t(f"{blk}.attn_{p}") for p in ("q", "k", "v")]
-            yield from fused(f"{sa}.qkv_proj", parts, [matrix(p) for p in parts], hidden)
+            q_info, k_info, v_info = (t(f"{blk}.attn_{p}") for p in ("q", "k", "v"))
+            q_rows = shard_rows(matrix(q_info), tp_rank, tp_size)
+            if tp_size > 1 and config.num_kv_heads >= tp_size:
+                k_rows = shard_rows(matrix(k_info), tp_rank, tp_size)
+                v_rows = shard_rows(matrix(v_info), tp_rank, tp_size)
+            else:
+                k_rows = matrix(k_info)
+                v_rows = matrix(v_info)
+            yield from fused(f"{sa}.qkv_proj", [q_info, k_info, v_info], [q_rows, k_rows, v_rows], hidden)
             out = t(f"{blk}.attn_output")
-            yield from fused(f"{sa}.o_proj", [out], [matrix(out)], int(out.ne[0]))
+            o_w, deq = shard_cols(out, tp_rank, tp_size)
+            if deq:
+                yield f"{sa}.o_proj.weight", o_w
+            else:
+                yield from fused(f"{sa}.o_proj", [out], [o_w], int(out.ne[0]) // tp_size)
             yield f"{sa}.q_norm.weight", norm(f"{blk}.attn_q_norm")
             yield f"{sa}.k_norm.weight", norm(f"{blk}.attn_k_norm")
             iq, ik = t(f"{blk}.indexer.q_proj"), t(f"{blk}.indexer.k_proj")
@@ -254,8 +290,12 @@ def iter_gguf_weights(
         mlp = f"{pre}.mlp"
         yield f"{mlp}.gate.weight", float_tensor(t(f"{blk}.ffn_gate_inp"))
         sg, su, sd = (t(f"{blk}.ffn_{p}_shexp") for p in ("gate", "up", "down"))
-        yield from fused(f"{mlp}.shared_expert.gate_up_proj", [sg, su], [matrix(sg), matrix(su)], hidden)
-        yield from fused(f"{mlp}.shared_expert.down_proj", [sd], [matrix(sd)], config.shared_expert_intermediate_size)
+        yield from fused(f"{mlp}.shared_expert.gate_up_proj", [sg, su], [shard_rows(matrix(sg), tp_rank, tp_size), shard_rows(matrix(su), tp_rank, tp_size)], hidden)
+        sd_w, deq = shard_cols(sd, tp_rank, tp_size)
+        if deq:
+            yield f"{mlp}.shared_expert.down_proj.weight", sd_w
+        else:
+            yield from fused(f"{mlp}.shared_expert.down_proj", [sd], [sd_w], config.shared_expert_intermediate_size // tp_size)
         yield f"{mlp}.shared_expert_gate.weight", float_tensor(t(f"{blk}.ffn_gate_inp_shexp")).reshape(1, -1)
         yield from hc(f"{pre}.attn_hyper_connection", f"{blk}.hc_attn")
         yield from hc(f"{pre}.mlp_hyper_connection", f"{blk}.hc_ffn")

@@ -61,6 +61,20 @@ def load_nvfp4_extension():
     )
 
 
+@functools.cache
+def load_gguf_extension():
+    from torch.utils.cpp_extension import load
+
+    ggml_ft = Path(__file__).resolve().parents[1] / "kernel" / "csrc" / "ggml" / "freetoken"
+    return load(
+        name="freetoken_gguf_cpu_prefill",
+        sources=[str(_SRC / "gguf_prefill_ext.cpp")],
+        extra_include_paths=[str(_SRC), str(ggml_ft)],
+        extra_cflags=["-O3", "-march=native", "-std=c++20", "-pthread"],
+        verbose=False,
+    )
+
+
 def _check_activation(executor, activation: str) -> None:
     if activation not in executor.ACTIVATIONS:
         raise NotImplementedError(f"{type(executor).__name__} computes {executor.ACTIVATIONS} experts, not {activation!r}")
@@ -164,5 +178,39 @@ class Nvfp4CpuPrefill(Wna16CpuPrefill):
         logger.info(f"nvfp4 CPU prefill experts: {threads} threads on cpus {cpus}")
 
 
-__all__ = ["Nvfp4CpuPrefill", "Wna16CpuPrefill", "cpu_supported", "load_extension", "load_nvfp4_extension",
-           "rank_cpus"]
+class GgufCpuPrefill(Wna16CpuPrefill):
+    """Generic GGUF CPU prefill executor over ``ggml-cpu`` (all ggml quant types + float)."""
+
+    BANK_ROLES = ("gate_up", "down")
+    ACTIVATIONS = ("silu", "gelu", "gelu_tanh", "swigluoai", "swiglu_clamp", "swiglustep")
+
+    def __init__(self, *, hidden: int, inter: int, num_experts: int, top_k: int, max_tokens: int,
+                 threads: int, cpus: list[int], activation: str = "silu", alpha: float = 1.0) -> None:
+        from freetoken.kernel import ggml_cpu
+        from freetoken.moe.cpu_executor import _ACT_IDS
+
+        _check_activation(self, activation)
+        variant = ggml_cpu.select()
+        if variant is None:
+            raise RuntimeError("GgufCpuPrefill requires ggml-cpu kernels (x86-64 only)")
+        ext = load_gguf_extension()
+        ext.set_ggml_cpu(variant.api)
+        impl = ext.GgufCpuPrefill(threads, cpus, hidden, inter, num_experts,
+                                  act_id=_ACT_IDS[activation], alpha=float(alpha))
+        self._init_buffers(impl, hidden, top_k, max_tokens)
+        logger.info(f"gguf CPU prefill experts ({variant.name}): {threads} threads on cpus {cpus}")
+
+    def set_layer(self, layer_id: int, banks: dict[str, torch.Tensor], *,
+                  gate_up_type: int, down_type: int, limit: float | None = None) -> None:
+        self.last_layer = max(getattr(self, "last_layer", 0), layer_id)
+        gu, dn = banks["gate_up"], banks["down"]
+        sc = banks.get("global")
+        gu_stride = gu.stride(0) * gu.element_size()
+        dn_stride = dn.stride(0) * dn.element_size()
+        sc_stride = sc.stride(0) * sc.element_size() if sc is not None else 0
+        self.impl.set_layer(layer_id, gu, dn, sc, gate_up_type, down_type, _limit(limit),
+                            gu_stride=gu_stride, dn_stride=dn_stride, sc_stride=sc_stride)
+
+
+__all__ = ["GgufCpuPrefill", "Nvfp4CpuPrefill", "Wna16CpuPrefill", "cpu_supported",
+           "load_extension", "load_gguf_extension", "load_nvfp4_extension", "rank_cpus"]

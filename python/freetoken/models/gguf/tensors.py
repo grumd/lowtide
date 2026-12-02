@@ -7,7 +7,17 @@ from typing import Iterator
 import numpy as np
 import torch
 
-from freetoken.layers.quantization.ggml_types import NVFP4, is_quantized, pad_rows, scale_name, segment_param, segments
+from freetoken.layers.quantization.ggml_types import (
+    NVFP4,
+    can_raw_shard_cols,
+    is_quantized,
+    pad_rows,
+    row_bytes,
+    scale_name,
+    segment_param,
+    segments,
+)
+from freetoken.utils import div_ceil, div_even
 
 from .reader import GgufTensorInfo, gguf_tensor_index
 
@@ -121,4 +131,69 @@ def fused(prefix: str, infos: list[GgufTensorInfo], parts: list[torch.Tensor], k
         yield f"{prefix}.ggml_scale", scales
 
 
-__all__ = ["check_scales", "dequantized_tensor", "float_tensor", "fused", "matrix", "packed_rows", "table_matrix", "weight_scale"]
+def shard_rows(t: torch.Tensor, tp_rank: int, tp_size: int, *, pad: bool = False) -> torch.Tensor:
+    """Slice ``t`` along dim 0 for ``tp_rank`` of ``tp_size``."""
+    if tp_size == 1:
+        return t
+    if pad:
+        n_tp = div_ceil(t.shape[0], tp_size)
+        start = tp_rank * n_tp
+        out = t.new_zeros(n_tp, *t.shape[1:])
+        piece = t[start : start + n_tp]
+        out[: piece.shape[0]] = piece
+        return out
+    n = div_even(t.shape[0], tp_size)
+    return t[tp_rank * n : (tp_rank + 1) * n].contiguous()
+
+
+def _dequant_bf16(info: GgufTensorInfo) -> torch.Tensor:
+    w = dequantized_tensor(info).to(torch.bfloat16)
+    s = weight_scale(info)
+    if s is not None:
+        if s.numel() != 1:
+            raise NotImplementedError(f"{info.name}: {s.numel()} scales for dense column shard, expected 1")
+        w = w * s.to(torch.bfloat16)
+    return w
+
+
+def shard_cols(info: GgufTensorInfo, tp_rank: int, tp_size: int) -> tuple[torch.Tensor, bool]:
+    """Slice ``info``'s input columns (dim 1 in torch order) for RowParallel TP; returns ``(tensor, dequantized)``."""
+    if tp_size == 1:
+        return matrix(info), False
+    k = int(info.ne[0])
+    k_loc = div_even(k, tp_size)
+    if not is_quantized(info.ggml_type):
+        w = float_tensor(info)
+        return w[:, tp_rank * k_loc : (tp_rank + 1) * k_loc].contiguous(), False
+    if can_raw_shard_cols(info.ggml_type, k_loc):
+        rb = row_bytes(info.ggml_type, k_loc)
+        w = packed_rows(info)
+        return w[:, tp_rank * rb : (tp_rank + 1) * rb].contiguous(), False
+    w = _dequant_bf16(info)
+    return w[:, tp_rank * k_loc : (tp_rank + 1) * k_loc].contiguous(), True
+
+
+def shard_tiled_cols(info: GgufTensorInfo, outer: int, inner: int, tp_rank: int, tp_size: int) -> tuple[torch.Tensor, bool]:
+    """Slice tiled columns ``(outer, inner)`` along ``inner`` for RowParallel TP; returns ``(tensor, dequantized)``."""
+    if tp_size == 1:
+        return matrix(info), False
+    inner_loc = div_even(inner, tp_size)
+    if not is_quantized(info.ggml_type):
+        w = float_tensor(info)
+        rows = w.shape[0]
+        return w.view(rows, outer, inner)[:, :, tp_rank * inner_loc : (tp_rank + 1) * inner_loc].reshape(rows, outer * inner_loc).contiguous(), False
+    if can_raw_shard_cols(info.ggml_type, inner_loc) and can_raw_shard_cols(info.ggml_type, inner):
+        rb_inner = row_bytes(info.ggml_type, inner)
+        rb_loc = row_bytes(info.ggml_type, inner_loc)
+        w = packed_rows(info)
+        rows = w.shape[0]
+        return w.view(rows, outer, rb_inner)[:, :, tp_rank * rb_loc : (tp_rank + 1) * rb_loc].reshape(rows, outer * rb_loc).contiguous(), False
+    w = _dequant_bf16(info)
+    rows = w.shape[0]
+    return w.view(rows, outer, inner)[:, :, tp_rank * inner_loc : (tp_rank + 1) * inner_loc].reshape(rows, outer * inner_loc).contiguous(), True
+
+
+__all__ = [
+    "check_scales", "dequantized_tensor", "float_tensor", "fused", "matrix", "packed_rows",
+    "shard_cols", "shard_rows", "shard_tiled_cols", "table_matrix", "weight_scale",
+]

@@ -18,8 +18,6 @@ class GgmlEmbeddingKernel(EmbeddingKernel):
     name = "ggml"
 
     def unusable_reason(self, cfg: EmbeddingConfig) -> str | None:
-        if cfg.tp_size > 1:
-            return "GGUF tables are not sharded over TP"
         # llama.cpp reads no token_embd scale and refuses a tied NVFP4 head that has one
         return "GGUF tables with a weight scale are not supported" if cfg.scheme.weight.scale is not None else None
 
@@ -28,7 +26,18 @@ class GgmlEmbeddingKernel(EmbeddingKernel):
 
         cfg = layer.quant_method.cfg
         (ggml_type,) = gguf_types(cfg.scheme)
-        rows = ggml.get_rows(layer.weight, ggml_type, cfg.embedding_dim, ids.reshape(-1).to(torch.int32), cfg.dtype)
+        flat = ids.reshape(-1).to(torch.int32)
+        if layer.tp_size > 1:
+            start, length = layer.vocab_range
+            local = flat - start
+            mask = (local >= 0) & (local < length)
+            rows = ggml.get_rows(
+                layer.weight, ggml_type, cfg.embedding_dim,
+                local.clamp(0, max(0, length - 1)), cfg.dtype,
+            )
+            rows.masked_fill_(~mask.unsqueeze(-1), 0)
+        else:
+            rows = ggml.get_rows(layer.weight, ggml_type, cfg.embedding_dim, flat, cfg.dtype)
         return rows.view(*ids.shape, cfg.embedding_dim)
 
     def logits(self, layer: Any, x: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:

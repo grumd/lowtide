@@ -40,6 +40,8 @@ class GgufFormat final : public MoeFormat {
     std::call_once(tables, ggml_.init);
     gu_ = kernel(static_cast<int>(a.option("gate_up_type")), p.H, "gate_up");
     dn_ = kernel(static_cast<int>(a.option("down_type")), p.I, "down");
+    gu_expert_stride_ = static_cast<size_t>(a.option("gate_up_stride", static_cast<int64_t>(2) * p.I * gu_.row_bytes));
+    dn_expert_stride_ = static_cast<size_t>(a.option("down_stride", static_cast<int64_t>(p.H) * dn_.row_bytes));
     xf_.resize(p.H);
     xq_.resize(static_cast<size_t>(p.max_tokens) * gu_.act_row_bytes);
     gq_.resize(static_cast<size_t>(p.max_tokens) * p.top_k * dn_.act_row_bytes);
@@ -62,7 +64,7 @@ class GgufFormat final : public MoeFormat {
   }
 
   void gate_up(int layer, int e, int tok, int i0, int i1, const bf16_t* /*x*/, float w_in, bf16_t* g) const override {
-    const uint8_t* w = static_cast<const uint8_t*>(tbl_at(gate_up_, layer)) + static_cast<size_t>(e) * 2 * p.I * gu_.row_bytes;
+    const uint8_t* w = static_cast<const uint8_t*>(tbl_at(gate_up_, layer)) + static_cast<size_t>(e) * gu_expert_stride_;
     const uint8_t* xq = xq_.data() + static_cast<size_t>(tok) * gu_.act_row_bytes;
     const float* sc = expert_scales(layer, e);
     gated_rows(p, layer, i0, i1, w_in, g, [&](int row) {
@@ -74,10 +76,13 @@ class GgufFormat final : public MoeFormat {
 
   void down(int layer, int h0, int h1, const DownRoute* routes, int n, float* out) const override {
     const uint8_t* w = static_cast<const uint8_t*>(tbl_at(down_, layer));
-    for (int h = h0; h < h1; ++h)
-      for (int j = 0; j < n; ++j)
-        dn_.vec_dot(p.I, &out[j * kRowBlock + h - h0], 0, w + (static_cast<size_t>(routes[j].e) * p.H + h) * dn_.row_bytes, 0,
-                    gq_.data() + static_cast<size_t>(routes[j].r) * dn_.act_row_bytes, 0, 1);
+    for (int j = 0; j < n; ++j) {
+      const uint8_t* ew = w + static_cast<size_t>(routes[j].e) * dn_expert_stride_;
+      const uint8_t* gq = gq_.data() + static_cast<size_t>(routes[j].r) * dn_.act_row_bytes;
+      float* dst = out + j * kRowBlock;
+      for (int h = h0; h < h1; ++h)
+        dn_.vec_dot(p.I, &dst[h - h0], 0, ew + static_cast<size_t>(h) * dn_.row_bytes, 0, gq, 0, 1);
+    }
     if (scales_ == nullptr) return;
     for (int j = 0; j < n; ++j) {
       const float s = expert_scales(layer, routes[j].e)[2];
@@ -106,6 +111,7 @@ class GgufFormat final : public MoeFormat {
   const uint64_t* down_;
   const uint64_t* scales_;
   ft_ggml_row_kernel gu_{}, dn_{};
+  size_t gu_expert_stride_ = 0, dn_expert_stride_ = 0;
   std::vector<float> xf_;
   // the activation in the vec_dot input type: x per token, g per route
   AlignedVector<uint8_t> xq_, gq_;

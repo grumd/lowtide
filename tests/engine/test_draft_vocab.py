@@ -80,3 +80,39 @@ def test_quantized_rows_argmax_over_their_fp8_values():
     sub = torch.tensor(frequent, device="cuda")
     want = sub[logits[:, sub].argmax(dim=-1)].to(torch.int32)
     assert torch.equal(dv.argmax(x), want)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the GGUF Q8_0 rows run ggml.mul_mat")
+def test_gguf_q8_0_head_argmax_over_the_frequent_set():
+    import numpy as np
+    from freetoken.layers.quantization.ggml_types import Q8_0, Segment, pad_rows, row_bytes
+    from freetoken.third_party.gguf import GGMLQuantizationType as QType, quants
+
+    rng = np.random.default_rng(7)
+    wf = rng.normal(0, 0.2, (V, K)).astype(np.float32)
+    packed = quants.quantize(wf, QType.Q8_0).reshape(V, row_bytes(Q8_0, K))
+    deq = torch.from_numpy(quants.dequantize(packed, QType.Q8_0)).cuda()
+    pad = pad_rows(Q8_0, K)
+    w = torch.zeros(V + pad, packed.shape[1], dtype=torch.uint8, device="cuda")
+    w[:V].copy_(torch.from_numpy(packed))
+    head = SimpleNamespace(
+        vocab_range=(0, V),
+        num_embeddings=V,
+        embedding_dim=K,
+        tp_size=1,
+        tied_embedding=None,
+        bias=None,
+        ggml_scale=None,
+        weight=w,
+        _ggml_segments=[Segment(Q8_0, 0, 1, 0, V)],
+    )
+    assert DraftVocabHead.supported(head)
+    dv = DraftVocabHead(head, size=16, device=torch.device("cuda"))
+    frequent = list(range(100, 116))
+    dv.observe(frequent * (dvmod.WARMUP_TOKENS // 16 + 1))
+    assert dv.active and dv.w.dtype == torch.uint8 and dv.ggml_type == Q8_0
+    x = torch.randn(3, K, dtype=torch.bfloat16, device="cuda")
+    logits = x.float() @ deq.T
+    sub = torch.tensor(frequent, device="cuda")
+    want = sub[logits[:, sub].argmax(dim=-1)].to(torch.int32)
+    assert torch.equal(dv.argmax(x), want)

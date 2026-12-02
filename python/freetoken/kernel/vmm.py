@@ -130,7 +130,9 @@ class ElasticTensor:
         dtype: torch.dtype,
         initial: Iterable[Interval],
         *,
+        tail_bytes: int = 0,
         zero_on_map: bool = False,
+        allow_empty: bool = False,
     ) -> None:
         drv = _drv()
         self.pool = pool
@@ -138,22 +140,31 @@ class ElasticTensor:
         self.dtype = dtype
         self.nbytes = math.prod(self.shape) * dtype.itemsize
         chunk = pool.chunk_bytes
-        self.va_bytes = max(chunk, -(-self.nbytes // chunk) * chunk)
+        self.va_bytes = max(chunk, -(-(self.nbytes + tail_bytes) // chunk) * chunk)
         self.va = int(_check(drv.cuMemAddressReserve(self.va_bytes, chunk, 0, 0)))
         self.zero_on_map = zero_on_map
         self._mapped: dict[int, object] = {}
         self._bytes: torch.Tensor | None = None
         self.tensor: torch.Tensor | None = None
+        init_list = list(initial)
+        empty_init = allow_empty and not chunk_ranges(init_list, chunk)
         # torch derives the tensor's device from the pointer, so the first chunk must be live
-        # before the view exists.
-        self.set_required(list(initial))
+        # before the view exists; allow_empty unmaps it immediately after creating the view.
+        self.set_required([(0, chunk)] if empty_init else init_list)
         if 0 not in self._mapped:
             raise ValueError("an elastic tensor must keep its first chunk mapped")
         self._bytes = torch.as_tensor(_CudaSpan(self.va, self.va_bytes), device=pool.device)
         self.tensor = self._bytes[: self.nbytes].view(dtype).view(self.shape)
-        if zero_on_map:
+        if empty_init:
+            self.set_required([])
+        elif zero_on_map:
             for lo, hi in self._runs(sorted(self._mapped)):
                 self._bytes[lo * chunk : hi * chunk].zero_()
+
+    def zero_tail(self, active_bytes: int, tail_bytes: int) -> None:
+        """Zero ``tail_bytes`` immediately after ``active_bytes`` (for MMQ out-of-bounds reads)."""
+        if tail_bytes > 0 and self._bytes is not None:
+            self._bytes[active_bytes : active_bytes + tail_bytes].zero_()
 
     @property
     def num_mapped(self) -> int:

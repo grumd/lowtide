@@ -58,14 +58,17 @@ def _disable_unsafe_cpu_moe_graphs(config: EngineConfig, executor, dtype, tp_cpu
         object.__setattr__(config, "cuda_graph_max_bs", 0)
 
 
-def _clamp_decode_batch_to_pools(config: EngineConfig, pool_sizes: list[int]) -> None:
+def _clamp_decode_batch_to_pools(
+    config: EngineConfig, pool_sizes: list[int], rows_per_req: int | None = None
+) -> None:
     """Clamp the decode batch so every GPU-decoded layer's routed experts fit in its pool."""
     num_experts = config.model_config.num_experts
     small = [s for s in pool_sizes if s < num_experts]
     if not small:
         return
-    # a decode step routes every row of every request, decode_rows_per_req rows each
-    limit = min(small) // (config.model_config.num_experts_per_tok * config.decode_rows_per_req)
+    rows = config.decode_rows_per_req if rows_per_req is None else rows_per_req
+    # a decode step routes every row of every request, rows_per_req rows each (including verify windows)
+    limit = min(small) // (config.model_config.num_experts_per_tok * rows)
     if config.max_running_req > limit:
         logger.warning_rank0(
             f"the smallest MoE slot pool has {min(small)} slots; lowering max_running_req "
@@ -372,7 +375,9 @@ def _host_embedding_keys(model, config: EngineConfig) -> frozenset[str]:
     # a tied LM head reads its whole table every step, so that table stays on the GPU
     tied = {id(op.tied_embedding) for op in iter_ops(model) if isinstance(op, ParallelLMHead) and op.tied_embedding is not None}
     tables = {
-        id(op.weight) for op in iter_ops(model) if type(op) is VocabParallelEmbedding and id(op) not in tied and not op.quant_method.online
+        id(op.weight) for op in iter_ops(model)
+        if type(op) is VocabParallelEmbedding and id(op) not in tied and not op.quant_method.online
+        and op.quant_method.kind in (QuantKind.NONE, QuantKind.GGUF)
     }
     keys = frozenset(key for key, t in model.state_dict().items() if id(t) in tables)
     if config.embed_weights == "auto":
@@ -1221,7 +1226,9 @@ class Engine:
         if parts:
             batch.mm_embeds = torch.cat([p.to(self.dtype) for p in parts], dim=0)
 
-    def _resolve_auto_moe_cache_size(self, config: EngineConfig, banks, method=None, max_slots=None) -> tuple[int, int, bool]:
+    def _resolve_auto_moe_cache_size(
+        self, config: EngineConfig, banks, method=None, max_slots=None, num_experts: int | None = None
+    ) -> tuple[int, int, bool]:
         """Resolve --moe-cache-auto into (moe_cache_size, num_pages, prefill_overlap).
 
         Pure glue over the Phase-1 budget policy; isolated here so it is unit-testable
@@ -1239,7 +1246,7 @@ class Engine:
         spec_fixed, draft_page = self._spec_budget(config)
         fixed_cache_size += spec_fixed
         cache_per_page += draft_page
-        num_experts = config.model_config.num_experts
+        num_experts = num_experts if num_experts is not None else config.model_config.num_experts
         total_experts = config.model_config.num_moe_layers * num_experts
         return resolve_moe_cache_auto(
             baseline_free=self._baseline_free,
@@ -1269,12 +1276,14 @@ class Engine:
             config.page_size,
         )
 
-    def _plan_elastic(self, config: EngineConfig, banks, method) -> None:
+    def _plan_elastic(
+        self, config: EngineConfig, banks, method, pools=None, *, multi_or_padded: bool = False, num_experts: int | None = None
+    ) -> list[int]:
         """Elastic VRAM: size the virtual reservations of the expert banks and the KV pool from
         the VRAM free now, before either exists. The physical pool is settled in finalize()."""
         from freetoken.engine.cache_budget import (
-            expert_bytes_per_slot, kv_session_pages, plan_elastic_geometry, prefill_reserve_bytes,
-            prefill_workspace,
+            expert_bytes_per_slot, kv_session_pages, plan_elastic_geometry,
+            plan_multi_pool_elastic_geometry, prefill_reserve_bytes, prefill_workspace,
         )
         from freetoken.engine.elastic import ElasticVram
 
@@ -1291,30 +1300,65 @@ class Engine:
         self._elastic_keep_free = config.vram_keep_free_mb << 20
         free = self._sync_get_memory()[0]
         min_pages = div_ceil(config.elastic_kv_min_tokens, page_tokens)
-        cap_slots, cap_pages = plan_elastic_geometry(
-            budget_bytes=free - fixed - self._elastic_reserve - self._elastic_keep_free,
-            per_expert_bytes=expert_bytes_per_slot(banks.sources),
-            cache_per_page=cache_per_page,
-            num_experts=config.model_config.num_experts,
-            total_experts=config.model_config.num_moe_layers * config.model_config.num_experts,
-            prefill_overlap=config.moe_prefill_overlap,
-            floor_slots=config.expert_cache_min_slots,
-            min_pages=min_pages,
-            max_slots=method.slot_limit() if method is not None else None,
-            lendable_bytes=self._elastic_reserve if config.elastic_lend_after > 0 else 0,
-        )
+        budget = free - fixed - self._elastic_reserve - self._elastic_keep_free
+        lendable = self._elastic_reserve if config.elastic_lend_after > 0 else 0
+
+        if not multi_or_padded:
+            e_count = num_experts if num_experts is not None else config.model_config.num_experts
+            cap_slots, cap_pages = plan_elastic_geometry(
+                budget_bytes=budget,
+                per_expert_bytes=expert_bytes_per_slot(banks.sources),
+                cache_per_page=cache_per_page,
+                num_experts=e_count,
+                total_experts=config.model_config.num_moe_layers * e_count,
+                prefill_overlap=config.moe_prefill_overlap,
+                floor_slots=config.expert_cache_min_slots,
+                min_pages=min_pages,
+                max_slots=method.slot_limit() if method is not None else None,
+                lendable_bytes=lendable,
+            )
+            pool_floors = [config.expert_cache_min_slots]
+            pool_caps = [cap_slots]
+            pool_weights = [1.0]
+        else:
+            num_bufs = 2 if config.moe_prefill_overlap else 1
+            tails = banks.row_tail_bytes or {}
+            stage_bytes = 0
+            for role, per_layer in banks.sources.items():
+                layer_max = max(t.numel() * t.element_size() for t in per_layer)
+                tail_max = max(tails.get(role, [0]))
+                stage_bytes += num_bufs * (layer_max + (-(-tail_max // 16) * 16))
+            pool_specs = [
+                (len(p.layers), p.max_num_slots, self._moe_layer_slot_bytes[p.layers[0]], p.min_num_slots)
+                for p in pools
+            ]
+            pool_floors, pool_caps, cap_pages = plan_multi_pool_elastic_geometry(
+                budget_bytes=budget,
+                pool_specs=pool_specs,
+                cache_per_page=cache_per_page,
+                min_pages=min_pages,
+                floor_slots_total=config.expert_cache_min_slots,
+                stage_bytes=stage_bytes,
+                lendable_bytes=lendable,
+            )
+            pool_weights = [float(len(p.layers)) for p in pools]
+            cap_slots = sum(pool_caps)
+
         cap_pages = max(min_pages, min(cap_pages, kv_session_pages(config)))
         self.elastic = ElasticVram(
             self.device,
             min_pages=min_pages,
             step_pages=div_ceil(config.elastic_kv_step_tokens, page_tokens),
-            floor_slots=config.expert_cache_min_slots,
+            floor_slots=sum(pool_floors),
             cap_slots=cap_slots,
             cap_pages=cap_pages,
             lend_after=config.elastic_lend_after,
             prefill_min_tokens=lo,
             prefill_max_tokens=hi,
             prefill_bytes_per_token=workspace[1],
+            pool_floors=pool_floors,
+            pool_caps=pool_caps,
+            pool_weights=pool_weights,
         )
         object.__setattr__(config, "moe_cache_size", cap_slots)
         object.__setattr__(config, "num_page_override", cap_pages)
@@ -1322,16 +1366,20 @@ class Engine:
             f"elastic VRAM: reserving {cap_slots} expert slots / {cap_pages * page_tokens} KV tokens "
             f"of address space ({mem_GB(free)} free before the caches)"
         )
+        return pool_caps
 
     def _check_vram_only(self, config: EngineConfig, decode_target: str) -> bool:
         """--moe-vram-only: whether the expert banks load as host cells (and why not, if asked for)."""
         if not config.moe_vram_only:
             return False
         from freetoken.checkpoint.ftw import is_ftw_checkpoint
+        from freetoken.models.gguf.reader import is_gguf_path
 
         problem = None
-        if not (config.model_path and is_ftw_checkpoint(config.model_path)) or config.use_dummy_weight:
-            problem = "it needs an FTW checkpoint with expert banks (see `ft checkpoint`)"
+        if not (config.model_path and (is_ftw_checkpoint(config.model_path) or is_gguf_path(config.model_path))) or config.use_dummy_weight:
+            problem = "it needs an FTW or GGUF checkpoint with expert banks (see `ft checkpoint`)"
+        elif config.model_path and is_gguf_path(config.model_path) and config.moe_cache_scope != "unified":
+            problem = "GGUF --moe-vram-only requires --moe-cache-scope unified"
         elif decode_target != "gpu":
             problem = "it needs --moe-strategy offload with GPU decode"
         elif not (config.moe_prefill_overlap and config.moe_prefill_hit_d2d):
@@ -1348,19 +1396,26 @@ class Engine:
         late_count = len(late.layers) if late is not None else 0
         seeded = cache.seed_vram_only()
         self._late_expert_layers = None
-        cell = sum(pool.row_bytes for pool in cache.host_pools.values() if pool.releasable)
-        kept = sum(pool.row_bytes for pool in cache.host_pools.values() if not pool.releasable)
-        total = cache.num_layers * cache.num_experts
-        in_ram = total - int(cache._cell_out.sum())
+        hcs = cache._pool_host_cells
+        total = sum(hc.total for hc in hcs)
+        in_ram = sum(int((~hc._cell_out).sum()) for hc in hcs)
+        released_bytes = sum(int(hc._cell_out.sum()) * hc._cell_bytes for hc in hcs) * self.config.tp_info.size
+        max_cell = max((hc._cell_bytes for hc in hcs), default=0)
+        kept = sum(
+            getattr(hp, "cell_stride", hp.row_bytes)
+            for hc in hcs
+            for hp in hc.host_pools.values()
+            if not hp.releasable
+        )
         logger.info_rank0(
             f"--moe-vram-only: {seeded} of {total} experts start in VRAM only; {in_ram} host cells stay in RAM "
-            f"(spare ones included), {(total - in_ram) * cell * self.config.tp_info.size / 2**30:.1f} GiB released; "
-            f"an expert's host cell is {cell / 2**20:.2f} MiB, and {kept / 1024:.0f} KiB of small rows stay pinned; "
+            f"(spare ones included), {released_bytes / 2**30:.1f} GiB released; "
+            f"an expert's host cell is up to {max_cell / 2**20:.2f} MiB, and {kept / 1024:.0f} KiB of small rows stay pinned; "
             f"{late_count} layers were read one at a time on their way into VRAM; spare cells leave "
             f"{cache.host_ram_keep_free / 2**30:.1f} GiB of host RAM free (--host-ram-keep-free-gb), and idle "
             f"points release host copies of cached experts below that"
         )
-        self._warn_vram_only_workspace(cache, cell)
+        self._warn_vram_only_workspace(cache, max_cell)
 
     def _warn_vram_only_workspace(self, cache, cell: int) -> None:
         """--moe-vram-only under elastic VRAM: the longest prefill chunk's workspace retires expert
@@ -1485,16 +1540,31 @@ class Engine:
                 f"--moe-cache-split {config.moe_cache_split} is ignored: all MoE layers share one slot pool "
                 f"(--moe-cache-scope per-layer gives each layer its own)"
             )
+        ep_active = config.tp_info.size > 1 and (
+            (method is not None and (bool(method.cfg.expert_parallel) or getattr(method.kernel, "expert_parallel", False)))
+            or bool(layer_methods and any(m.cfg.expert_parallel for m in layer_methods))
+        )
+        num_local_experts = (
+            config.model_config.num_experts // config.tp_info.size
+            if ep_active
+            else config.model_config.num_experts
+        )
         self._moe_slot_limit = _slot_limit(layer_methods) if layer_methods is not None else (method.slot_limit() if method is not None else None)
-        # with GPU decode, a pool below num_experts slots bounds the batch; the startup split keeps room for one request's decode step
-        pools = self._moe_pools(config.decode_rows_per_req if decode_target == "gpu" else 1)
+        # with GPU decode, a pool below num_experts slots bounds the batch; the startup split keeps room for one request's decode/verify step
+        rows_per_req = max(config.decode_rows_per_req, 1 + _cpu_decode_spec_depth(self.model, config))
+        pools = self._moe_pools(rows_per_req if decode_target == "gpu" else 1, num_experts=num_local_experts)
         size_cap = sum(p.max_num_slots for p in pools)
+        has_pad = bool(banks.row_tail_bytes and any(any(v) for v in banks.row_tail_bytes.values()))
+        multi_or_padded = len(pools) > 1 or has_pad
+        elastic_pool_caps = None
         if _elastic_vram(config):
-            if len(pools) > 1:
-                raise ValueError("elastic VRAM needs every MoE layer in one slot pool; pass --no-elastic-kv")
-            self._plan_elastic(config, banks, method)
+            elastic_pool_caps = self._plan_elastic(
+                config, banks, method, pools, multi_or_padded=multi_or_padded, num_experts=num_local_experts
+            )
         elif config.moe_cache_auto:
-            size, pages, overlap = self._resolve_auto_moe_cache_size(config, banks, method, max_slots=size_cap)
+            size, pages, overlap = self._resolve_auto_moe_cache_size(
+                config, banks, method, max_slots=size_cap, num_experts=num_local_experts
+            )
             object.__setattr__(config, "moe_cache_size", size)
             object.__setattr__(config, "moe_prefill_overlap", overlap)
             if config.num_page_override is None:
@@ -1522,22 +1592,30 @@ class Engine:
             # per_slot is a mean over layers, so with pools of different slot sizes the split can exceed the budget: shrink until it fits
             while size > 0 and self._moe_pool_bytes(split_slots(size, pools, self._moe_expert_counts)) > config.moe_cache_mem:
                 size -= 1
-            overlap = config.moe_prefill_overlap and size >= 2 * config.model_config.num_experts
+            overlap = config.moe_prefill_overlap and size >= 2 * num_local_experts
             object.__setattr__(config, "moe_cache_size", size)
             object.__setattr__(config, "moe_prefill_overlap", overlap)
             logger.info_rank0(
                 f"--moe-cache-mem {mem_GB(config.moe_cache_mem)} resolved moe_cache_size={size} "
                 f"({per_slot / 2**20:.2f} MiB per slot, prefill_overlap={overlap})"
             )
-        _require_offload_cache_size(config.moe_cache_size, config.model_config.num_experts)
-        pool_sizes = split_slots(config.moe_cache_size, pools, self._moe_expert_counts)
+        _require_offload_cache_size(config.moe_cache_size, num_local_experts)
+        pool_sizes = (
+            elastic_pool_caps
+            if elastic_pool_caps is not None
+            else split_slots(config.moe_cache_size, pools, self._moe_expert_counts)
+        )
         if len(pools) > 1:
             logger.info_rank0(
                 f"MoE slot pools: {config.moe_cache_scope}, {len(pools)} pools of {min(pool_sizes)}-{max(pool_sizes)} "
                 f"slots ({config.moe_cache_split})"
             )
             if decode_target == "gpu":
-                _clamp_decode_batch_to_pools(config, pool_sizes)
+                _clamp_decode_batch_to_pools(
+                    config,
+                    self.elastic.pool_floors if self.elastic is not None else pool_sizes,
+                    rows_per_req=rows_per_req,
+                )
         layout = layer_layouts = max_slots = None
         if layer_methods is not None:
             _check_layer_formats(banks, layer_methods)
@@ -1561,7 +1639,7 @@ class Engine:
             # Models with leading dense layers (GLM-4) only have experts on the MoE
             # layers; num_moe_layers == num_layers when first_k_dense_replace == 0.
             num_layers=config.model_config.num_moe_layers,
-            num_experts=config.model_config.num_experts,
+            num_experts=num_local_experts,
             cache_size=config.moe_cache_size,
             device=self.device,
             cache_policy=config.moe_cache_policy,
@@ -1575,12 +1653,14 @@ class Engine:
             max_slots=max_slots,
             pool_of_layer=pool_of_layer(pools, config.model_config.num_moe_layers),
             pool_sizes=pool_sizes,
+            expert_parallel=ep_active,
             verify_cpu=verify_cpu,
             bank_alloc=self.elastic.bank if self.elastic is not None else None,
-            active_slots=self.elastic.slots if self.elastic is not None else None,
+            active_slots=self.elastic.pool_slots if self.elastic is not None else None,
         )
         if self.elastic is not None:
             self.elastic.cache = cache
+            cache._elastic = self.elastic
         # before set_bank_sources: the residency validation and the copy plan's skip of non-pinned layers key on the CPU-layer set
         cache.cpu_layer_ids = cpu_layer_ids
         if locked_fetch:
@@ -1653,10 +1733,10 @@ class Engine:
     def _moe_pool_bytes(self, pool_sizes: list[int]) -> int:
         return sum(s * self._moe_layer_slot_bytes[g[0]] for g, s in zip(self._moe_pool_groups, pool_sizes))
 
-    def _moe_pools(self, batch: int) -> list:
+    def _moe_pools(self, batch: int, num_experts: int | None = None) -> list:
         """The slot pools, each with room for the routed experts of ``batch`` decode tokens."""
         model_config = self.config.model_config
-        num_experts = model_config.num_experts
+        num_experts = num_experts if num_experts is not None else model_config.num_experts
         min_num_slots = min(num_experts, model_config.num_experts_per_tok * batch)
         return make_pools(self._moe_pool_groups, num_experts, min_num_slots, self._moe_slot_limit)
 
@@ -1718,21 +1798,21 @@ class Engine:
         for m in methods:
             fmt, opts = m.cpu_spec()
             c = m.cfg
-            keys.append(layer_kind_key(fmt, opts, c.hidden, c.local_intermediate, c.top_k, self.cpu_moe_executor.num_threads))
-            labels.append(f"{_format_label(fmt, tuple(sorted(opts.items())))} {c.hidden}x{c.local_intermediate}")
+            inter = c.intermediate if (c.expert_parallel or getattr(m.kernel, "expert_parallel", False)) else c.local_intermediate
+            keys.append(layer_kind_key(fmt, opts, c.hidden, inter, c.top_k, self.cpu_moe_executor.num_threads))
+            labels.append(f"{_format_label(fmt, tuple(sorted(opts.items())))} {c.hidden}x{inter}")
         return keys, labels, rows
 
     def _maybe_init_wna16_cpu_prefill(self, cache, layers) -> None:
         """--moe-prefill-fetch < 1 (default 0.35): routed prefill chunks fetch that share of their
-        W4A16 / NVFP4 expert-cache misses over PCIe and compute the rest on this rank's share of
-        the CPU cores (moe/wna16_cpu_prefill.py)."""
+        W4A16 / NVFP4 / GGUF expert-cache misses over PCIe and compute the rest on this rank's
+        share of the CPU cores (moe/wna16_cpu_prefill.py)."""
         fetch = self.config.moe_prefill_fetch
         if fetch >= 1.0:
             return
         from freetoken.layers.moe import _ROUTED_PREFILL_TOKENS
         from freetoken.models.wna16_banks import wna16_down_k_off
         from freetoken.moe import wna16_cpu_prefill as wcp
-
         from freetoken.moe.legacy_format import canonical_role
 
         roles = ("gate_up", "gate_up_zero", "gate_up_scale", "down", "down_zero", "down_scale")
@@ -1741,20 +1821,24 @@ class Engine:
             bank_layers, bank_rows = cache.cpu_banks()  # one host pool, addressed by pool row
         sources = {canonical_role(k): v for k, v in bank_layers.items()}
         nvfp4 = set(sources) == set(wcp.Nvfp4CpuPrefill.BANK_ROLES)
-        kind = wcp.Nvfp4CpuPrefill if nvfp4 else wcp.Wna16CpuPrefill
+        gguf = set(sources) in ({"gate_up", "down"}, {"gate_up", "down", "global"}) and getattr(cache, "quant_format", "") in ("gguf", "gguf_scaled")
+        kind = wcp.GgufCpuPrefill if gguf else (wcp.Nvfp4CpuPrefill if nvfp4 else wcp.Wna16CpuPrefill)
         sample = layers[0]
         reason, unsupported = None, False
-        if set(sources) != set(roles) and not nvfp4:
-            reason = f"expert banks {sorted(cache.bank_sources)} are neither W4A16 nor NVFP4"
+        if not gguf and set(sources) != set(roles) and not nvfp4:
+            reason = f"expert banks {sorted(cache.bank_sources)} are not W4A16, NVFP4, or GGUF"
         elif cache.decode_target != "gpu" or cache.cpu_layer_ids or cache.verify_cpu:
             reason = "it needs the plain GPU decode target"
         elif (sample.activation not in kind.ACTIVATIONS or sample.apply_router_weight_on_input
               or sample.interleaved or sample.has_bias):
-            reason = (f"the {'NVFP4' if nvfp4 else 'W4A16'} CPU kernel computes {' / '.join(kind.ACTIVATIONS)} "
+            label = "GGUF" if gguf else ("NVFP4" if nvfp4 else "W4A16")
+            reason = (f"the {label} CPU kernel computes {' / '.join(kind.ACTIVATIONS)} "
                       f"experts (router weight after down) of concatenated, bias-free gate/up rows, not "
                       f"{sample.activation!r}")
             unsupported = True
-        elif not wcp.cpu_supported():
+        elif gguf and not _ggml_cpu_available():
+            reason = "this build has no ggml-cpu kernels"
+        elif not gguf and not wcp.cpu_supported():
             reason = "the CPU lacks AVX-512 BF16"
         if reason:
             (logger.warning_rank0 if unsupported else logger.info_rank0)(f"CPU prefill off: {reason}")
@@ -1767,7 +1851,14 @@ class Engine:
             threads=threads, cpus=wcp.rank_cpus(threads, tp.rank, tp.size),
         )
         try:
-            if nvfp4:
+            if gguf:
+                cfg0 = sample.quant_method.cfg
+                inter = cfg0.intermediate if sample.expert_parallel else cfg0.local_intermediate
+                executor = wcp.GgufCpuPrefill(
+                    hidden=sample.hidden_size, inter=inter,
+                    activation=sample.activation, alpha=float(sample.alpha), **common,
+                )
+            elif nvfp4:
                 gate_up = sources["gate_up"][0]  # [E, 2I, H/2] uint8
                 hidden, inter = gate_up.shape[2] * 2, gate_up.shape[1] // 2
                 executor = wcp.Nvfp4CpuPrefill(hidden=hidden, inter=inter, activation=sample.activation,
@@ -1784,8 +1875,22 @@ class Engine:
             logger.warning(f"CPU prefill off: {exc}")
             return
         limits = _layer_limits(layers)
-        for layer_id in range(cache.num_layers):
-            executor.set_layer(layer_id, {r: sources[r][layer_id] for r in roles}, limit=limits[layer_id])
+        if gguf:
+            from freetoken.layers.quantization.ggml_types import float_dtype
+            from freetoken.layers.quantization.moe.gguf import expert_types
+
+            gguf_roles = tuple(r for r in ("gate_up", "down", "global") if r in sources)
+            for layer_id in range(cache.num_layers):
+                gu_t, dn_t = expert_types(layers[layer_id].quant_method.cfg)
+                if float_dtype(gu_t) is not None and float_dtype(dn_t) is not None:
+                    gu_t = dn_t = 30  # BF16
+                executor.set_layer(
+                    layer_id, {r: sources[r][layer_id] for r in gguf_roles},
+                    gate_up_type=gu_t, down_type=dn_t, limit=limits[layer_id],
+                )
+        else:
+            for layer_id in range(cache.num_layers):
+                executor.set_layer(layer_id, {r: sources[r][layer_id] for r in roles}, limit=limits[layer_id])
         cache.cpu_prefill = executor
         cache.cpu_prefill_fetch = fetch
 
@@ -1813,7 +1918,8 @@ class Engine:
             share = autotune.snap(probe.share()) if probe is not None else autotune.snap(0.25)
         if tune_cutoff:
             e, k = cache.num_experts, cache.cpu_prefill.top_k
-            lo = -(-e // k)
+            global_e = e * config.tp_info.size if getattr(cache, "expert_parallel", False) else e
+            lo = -(-global_e // k)
             hi = max(lo, config.prefill_batch_max)
 
             def seed(skew: float) -> int:
@@ -1852,14 +1958,16 @@ class Engine:
         reason = None
         if cache.decode_target != "gpu" or cache.cpu_layer_ids or cache.verify_cpu:
             reason = "it needs --moe-strategy offload with GPU decode"
-        elif fmt not in ("nvfp4", "w4a16") or not hasattr(kernel, "decode_overlapped"):
-            reason = "it serves NVFP4 and W4A16 experts on the triton kernels only"
+        elif fmt not in ("nvfp4", "w4a16", "gguf", "gguf_scaled") or not hasattr(kernel, "decode_overlapped"):
+            reason = "it serves NVFP4, W4A16 and GGUF experts on the triton / ggml kernels only"
         elif not _cpu_split_decodes(kernel, fmt, sample):
             reason = (f"the {fmt} GPU / CPU decode split computes "
-                      f"{'silu, swiglu_clamp or swiglustep' if fmt == 'nvfp4' else 'silu'} experts with the router "
-                      f"weight after down, not {sample.activation!r}")
+                      f"{'silu, swiglu_clamp or swiglustep' if fmt == 'nvfp4' else 'silu' if fmt == 'w4a16' else 'supported'} "
+                      f"experts with the router weight after down, not {sample.activation!r}")
         elif fmt == "w4a16" and not wna16_cpu_supported():
             reason = "the W4A16 CPU kernel needs AVX-512 BF16"
+        elif fmt in ("gguf", "gguf_scaled") and not _ggml_cpu_available():
+            reason = "this build has no ggml-cpu kernels"
         elif cache._unpinned_layers:
             reason = "every expert layer must be pinned"
         if reason:
@@ -1883,6 +1991,11 @@ class Engine:
         mine = cores[tp.rank * per:(tp.rank + 1) * per]
         threads = _rank_cpu_threads(config)
         cpus = mine[len(mine) - threads:] if threads <= len(mine) else mine
+        layer_formats = (
+            [layer.quant_method.cpu_spec() for layer in sorted(layers, key=lambda l: l.layer_id)]
+            if fmt in ("gguf", "gguf_scaled")
+            else None
+        )
         executor = CpuMoeExecutor(
             cache,
             top_k=sample.top_k,
@@ -1891,10 +2004,11 @@ class Engine:
             swiglu_alpha=float(sample.alpha),
             swiglu_limit=_layer_limits(layers),
             num_threads=len(cpus),
-            # an --ngram-spec verify window computes its CPU routes in the same task
-            max_tokens=max(config.max_running_req, 1) * (1 + _spec_depth(self.model)),
+            # cover decode batches plus any speculative verify window (ngram, DFly2, MTP, spec proposer)
+            max_tokens=max(config.max_running_req, 1) * (1 + _cpu_decode_spec_depth(self.model, config)),
             device=self.device,
-            fmt=fmt,
+            layer_formats=layer_formats,
+            fmt=None if layer_formats is not None else fmt,
             cpus=cpus,
             coordinator_joins=True,
             out_fp32=True,
@@ -2071,7 +2185,8 @@ class Engine:
                 )
             try:
                 # a rebuild does not lower max_running_req again, so with GPU decode every pool must hold a full batch; hybrid caps its fetches instead
-                batch = config.max_running_req * config.decode_rows_per_req if self.moe_offload_cache.decode_target == "gpu" else 1
+                rows_per_req = max(config.decode_rows_per_req, 1 + _cpu_decode_spec_depth(self.model, config))
+                batch = config.max_running_req * rows_per_req if self.moe_offload_cache.decode_target == "gpu" else 1
                 moe_pool_sizes = split_slots(moe_cache_size, self._moe_pools(batch), self._moe_expert_counts)
                 self.moe_offload_cache.validate_rebuild(moe_cache_size, moe_pool_sizes)
             except ValueError as e:
@@ -2684,13 +2799,19 @@ def _layer_limits(layers) -> list[float | None]:
     return [layer.limit for layer in sorted(layers, key=lambda layer: layer.layer_id)]
 
 
+def _ggml_cpu_available() -> bool:
+    from freetoken.kernel import ggml_cpu
+
+    return ggml_cpu.select() is not None
+
+
 def _cpu_split_decodes(kernel, fmt: str, sample) -> bool:
     """Whether both halves of the CPU-assisted decode compute ``sample``'s experts: the GPU tile
     decode (``tile_decodes``; the W4A16 kernel has silu only) and the CPU executor (cpu_moe_ext.cpp:
-    NVFP4 runs the generic epilogue, W4A16 silu only)."""
+    NVFP4/GGUF run the generic epilogue, W4A16 silu only)."""
     from freetoken.moe.cpu_executor import compiled_extension_supports
 
-    if sample.apply_router_weight_on_input:
+    if sample.apply_router_weight_on_input or getattr(sample, "has_bias", False):
         return False
     tile_decodes = getattr(kernel, "tile_decodes", None)
     gpu = tile_decodes(sample) if tile_decodes is not None else sample.activation == "silu"
@@ -2718,6 +2839,18 @@ def _spec_depth(model) -> int:
     depth = max(int(ENV.NGRAM_SPEC_MAX_DRAFT.value), 0) if ENV.NGRAM_SPEC else 0
     if _dfly_drafter(model) is not None:
         depth = max(depth, min(5, max(1, int(ENV.DFLY_DRAFT_TOKENS.value))))
+    return depth
+
+
+def _cpu_decode_spec_depth(model, config: EngineConfig) -> int:
+    """Longest speculative draft count whose verify window runs through ``cache.cpu_decode``."""
+    from freetoken.env import ENV
+
+    depth = _spec_depth(model)
+    if getattr(model, "mtp", None) is not None:
+        depth = max(depth, max(1, int(ENV.MTP_DRAFT_TOKENS.value)))
+    if getattr(config, "speculative_algorithm", None) is not None:
+        depth = max(depth, max(0, int(getattr(config, "speculative_num_steps", 0))))
     return depth
 
 

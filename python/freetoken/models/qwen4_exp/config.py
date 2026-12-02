@@ -48,6 +48,8 @@ class Qwen4ExpArgs:
     # loop is wired; when disabled, iter_weights keeps dropping the mtp.* tensors.
     mtp_num_layers: int = 0
     mtp_enabled: bool = False
+    # (gate_up_ggml_type, down_ggml_type) when --mtp file loads a quantized Strata GGUF pack
+    mtp_ggml_expert_types: Tuple[int, int] | None = None
     image_token_id: int | None = None
     # GGUF stores ssm_out with its value-head columns in llama.cpp's tiled order
     gdn_out_heads_tiled: bool = False

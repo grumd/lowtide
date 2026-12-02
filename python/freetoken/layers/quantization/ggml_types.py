@@ -11,6 +11,7 @@ from freetoken.third_party import gguf
 
 # ggml reads up to this many values past the end of a packed matrix (llama.cpp MATRIX_ROW_PADDING)
 MATRIX_ROW_PADDING = 512
+Q8_0 = int(gguf.GGMLQuantizationType.Q8_0)
 
 UNQUANTIZED = frozenset(
     int(t) for t in (gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.F16, gguf.GGMLQuantizationType.BF16)
@@ -35,6 +36,16 @@ def type_name(ggml_type: int) -> str:
 
 def is_quantized(ggml_type: int) -> bool:
     return int(ggml_type) not in UNQUANTIZED
+
+
+def block_size(ggml_type: int) -> int:
+    """Number of values per quantization block for ``ggml_type``."""
+    return gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType(ggml_type)][0]
+
+
+def can_raw_shard_cols(ggml_type: int, local_k: int) -> bool:
+    """Whether ``local_k`` columns of ``ggml_type`` can be sliced on packed block boundaries."""
+    return not is_quantized(ggml_type) or (local_k % block_size(ggml_type) == 0)
 
 
 def row_bytes(ggml_type: int, k: int) -> int:
@@ -114,6 +125,7 @@ def has_expert_scales(tensor_types: dict[str, int]) -> bool:
 
 
 __all__ = [
-    "MATRIX_ROW_PADDING", "NVFP4", "Segment", "float_dtype", "has_expert_scales", "has_weight_scale", "is_quantized", "mmq_tail_bytes",
-    "pad_rows", "row_bytes", "scale_name", "segment_param", "segments", "type_name",
+    "MATRIX_ROW_PADDING", "NVFP4", "Q8_0", "Segment", "block_size", "can_raw_shard_cols", "float_dtype", "has_expert_scales",
+    "has_weight_scale", "is_quantized", "mmq_tail_bytes", "pad_rows", "row_bytes", "scale_name", "segment_param",
+    "segments", "type_name",
 ]

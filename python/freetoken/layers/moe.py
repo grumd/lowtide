@@ -96,8 +96,24 @@ class MoELayer(BaseOP):
         self.decode_target = decode_target
         self.prefix = prefix
         self.quant_method = quant_method_for(quant_config, self, prefix)
+        self.expert_parallel = bool(
+            tp_size > 1
+            and (
+                getattr(getattr(self.quant_method, "cfg", None), "expert_parallel", False)
+                or getattr(getattr(self.quant_method, "kernel", None), "expert_parallel", False)
+            )
+        )
+        self._ep_count = num_experts // tp_size if self.expert_parallel else num_experts
+        self._ep_start = self.tp_rank * self._ep_count if self.expert_parallel else 0
         if allocate_experts:
             self.quant_method.create_weights(self)
+
+    def _to_local_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
+        """Map global expert ids to this rank's ``[0, _ep_count)`` range, setting non-local ids to ``-1``."""
+        if not self.expert_parallel:
+            return topk_ids
+        local = topk_ids - self._ep_start
+        return torch.where((local >= 0) & (local < self._ep_count), local, -1).to(torch.int32)
 
     def finalize(self) -> None:
         self.quant_method.finalize(self)
@@ -113,6 +129,7 @@ class MoELayer(BaseOP):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
     ) -> torch.Tensor:
+        topk_ids = self._to_local_ids(topk_ids)
         return self.quant_method.apply(
             hidden_states, topk_weights, topk_ids, self.quant_method.resident_view(self),
             layer=self, is_prefill=get_global_ctx().batch.is_prefill,
@@ -261,7 +278,7 @@ class OffloadMoELayer(MoELayer):
             and cache.decode_target == "gpu"
             and not cache.verify_cpu
             and not cache.is_cpu_layer(self.layer_id)
-            and self.num_experts <= _LRU_MAX_QUERIES
+            and self._ep_count <= _LRU_MAX_QUERIES
         )
 
     def routed_forward(
@@ -359,6 +376,7 @@ class OffloadMoELayer(MoELayer):
         ids), so no ``ensure_experts``/``copy_missing`` here."""
         cache = self.offload_cache
         assert cache is not None
+        topk_ids = self._to_local_ids(topk_ids)
         # the early returns below have no slot copy to hide ``during_copy`` behind: it runs first
         run_first = during_copy or (lambda: None)
         # --moe-verify-cpu: the MTP verify's routed experts run on the CPU executor (RAM
@@ -374,14 +392,15 @@ class OffloadMoELayer(MoELayer):
             return self._decode_hybrid(cache, hidden_states, topk_weights, topk_ids)
         # the CPU-assisted paths need the batch phase; the plain GPU decode never reads it
         batch = get_global_ctx().batch if cache.cpu_decode is not None or cache.cpu_prefill is not None else None
+        is_verify = batch is not None and (bool(getattr(batch, "mtp_verify", False)) or getattr(batch, "phase", None) == "verify")
         # a speculative verify window is a few decode tokens: same CPU-assisted split
         if (cache.cpu_decode is not None and hidden_states.size(0) <= cache.cpu_decode.max_tokens
-                and (cache.verify_cpu_on if getattr(batch, "mtp_verify", False) else cache.cpu_decode_on)
-                and (_CPU_DECODE_PREFILL or not batch.is_prefill or getattr(batch, "mtp_verify", False))
+                and (cache.verify_cpu_on if is_verify else cache.cpu_decode_on)
+                and (_CPU_DECODE_PREFILL or not batch.is_prefill or is_verify)
                 and not cache.is_unpinned_layer(self.layer_id)):
             return self._decode_cpu_split(cache, hidden_states, topk_weights, topk_ids, during_copy)
         if (cache.cpu_prefill is not None and hidden_states.size(0) <= cache.cpu_prefill.max_tokens
-                and batch.is_prefill and not getattr(batch, "mtp_verify", False)):
+                and batch.is_prefill and not is_verify):
             run_first()
             return self._prefill_cpu_hybrid(cache, hidden_states, topk_weights, topk_ids)
         # Only a knob-extended prefill chunk gets here at this size; a big decode batch
@@ -429,7 +448,8 @@ class OffloadMoELayer(MoELayer):
         cpu = cache.cpu_decode
         T = hidden_states.size(0)
         io = cpu.stage(self.layer_id, T)
-        verify = getattr(get_global_ctx().batch, "mtp_verify", False)
+        batch = get_global_ctx().batch
+        verify = bool(getattr(batch, "mtp_verify", False)) or getattr(batch, "phase", None) == "verify"
         cache.ensure_experts_split(self.layer_id, topk_ids, topk_weights, hidden_states, io, verify)
         cpu.signal(self.layer_id, T)
         main = torch.cuda.current_stream(hidden_states.device)
@@ -469,15 +489,28 @@ class OffloadMoELayer(MoELayer):
         by ~410 MiB for good (Qwen3.8-Flash-Next, 512 experts), which the prefill reserve then
         lacks."""
         routed, inverse = torch.unique(topk_ids, return_inverse=True)
+        if self.expert_parallel:
+            valid = routed >= 0
+            if not bool(valid.all()):
+                routed = routed[valid]
+                inverse = inverse - 1
+            if routed.numel() == 0:
+                return torch.zeros_like(hidden_states)
         slots = routed.to(torch.int32).view(1, -1)
         cache.ensure_experts_capped(self.layer_id, slots, 1.0)  # expert ids -> slot ids, in place
         cache.copy_missing()
         cache.demote_fetched()  # a prefill chunk must not flush decode's working set
+        flat_slots = slots.view(-1)
+        mapped = (
+            torch.where(inverse >= 0, flat_slots[inverse.clamp_min(0)], -1).to(torch.int32)
+            if self.expert_parallel
+            else flat_slots[inverse].to(torch.int32)
+        )
         return self._expert_gemm(
             cache,
             hidden_states,
             topk_weights,
-            slots.view(-1)[inverse].to(torch.int32),
+            mapped,
             views=cache.pool_bank_views(self.layer_id),
             n=None,
             alphas=cache.alphas_for_slots(self.layer_id),
@@ -500,19 +533,35 @@ class OffloadMoELayer(MoELayer):
         route row unwritten)."""
         cpu = cache.cpu_prefill
         T = hidden_states.size(0)
+        ep = getattr(self, "expert_parallel", False)
         routed, inverse, counts = torch.unique(topk_ids, return_inverse=True, return_counts=True)
+        if ep:
+            valid = routed >= 0
+            if not bool(valid.all()):
+                routed = routed[valid]
+                counts = counts[valid]
+                inverse = inverse - 1
+            if routed.numel() == 0:
+                return torch.zeros_like(hidden_states)
         slots = routed.to(torch.int32).view(1, -1)
         cache.ensure_experts_capped(self.layer_id, slots, cache.cpu_prefill_fetch, counts)  # -> slot / -1
-        route_slot = slots.view(-1)[inverse]
-        on_cpu = route_slot < 0
+        flat_slots = slots.view(-1)
+        if ep:
+            route_slot = torch.where(inverse >= 0, flat_slots[inverse.clamp_min(0)], -1).to(torch.int32)
+            on_cpu = (inverse >= 0) & (route_slot < 0)
+            on_gpu = (inverse >= 0) & (route_slot >= 0)
+        else:
+            route_slot = flat_slots[inverse]
+            on_cpu = route_slot < 0
+            on_gpu = ~on_cpu
         cpu.x[:T].copy_(hidden_states, non_blocking=True)
-        cpu.ids[:T].copy_(torch.where(on_cpu, cache.cpu_rows(self.layer_id, topk_ids).to(torch.int32), -1),
+        cpu.ids[:T].copy_(torch.where(on_cpu, cache.cpu_rows(self.layer_id, topk_ids.clamp_min(0)).to(torch.int32), -1),
                           non_blocking=True)
         cpu.w[:T].copy_(topk_weights, non_blocking=True)
         # the routes of the least-routed (1 - fetch share) experts, the share the CPU computes of
         # the misses: the cutoff's starting estimate (engine/autotune.py) reads how few they are
         n_low = max(1, int((1 - cache.cpu_prefill_fetch) * routed.numel()))
-        cpu.meta.copy_(torch.stack([route_slot.max().long(), on_cpu.logical_not().sum(),
+        cpu.meta.copy_(torch.stack([route_slot.max().long(), on_gpu.sum(),
                                     cache.num_indices[0], routed.new_tensor(routed.numel()).long(),
                                     torch.sort(counts).values[:n_low].sum()]),
                        non_blocking=True)
@@ -525,39 +574,54 @@ class OffloadMoELayer(MoELayer):
         cache.copy_missing()
         cache.demote_fetched(n_fetch)  # a prefill chunk must not flush decode's working set
         gpu_routes = None
+        gpu_weights = None
+        kernel = getattr(getattr(self, "quant_method", None), "kernel", None)
         if n_gpu:
-            # Called directly, not through the method's apply: that derives the compact routed
-            # set with another torch.unique, whose host sync would hold the CPU work back until
-            # the PCIe fetch above lands. CPU experts read a resident slot at weight 0.
-            from freetoken.layers.quantization.moe.base import limit_or_inf
-            from freetoken.moe.legacy_format import canonical_role
-
-            t = {canonical_role(n): v for n, v in zip(cache.bank_schema, cache.pool_bank_views(self.layer_id))}
-            expert_map = slots.view(-1).masked_fill(slots.view(-1) < 0, resident)
-            common = dict(expert_map=expert_map, reduce=False)
-            args = (topk_weights.masked_fill(on_cpu, 0), inverse.to(torch.int32), expert_map.numel(),
-                    self.activation, self.apply_router_weight_on_input, float(self.alpha), limit_or_inf(self))
-            if "gate_up_global" in t:
-                from freetoken.moe.fused_nvfp4_tile import fused_experts_nvfp4_tile
-
-                gpu_routes = fused_experts_nvfp4_tile(
-                    hidden_states, t["gate_up"], t["gate_up_scale"], t["gate_up_global"],
-                    t["down"], t["down_scale"], t["down_global"], *args, **common,
+            if hasattr(kernel, "prefill_partial"):
+                view = self._expert_view(
+                    cache, cache.pool_bank_views(self.layer_id), None,
+                    cache.alphas_for_slots(self.layer_id), route_slot,
+                )
+                gpu_routes, gpu_weights = kernel.prefill_partial(
+                    self, hidden_states, topk_weights.masked_fill(~on_gpu, 0.0), route_slot, view
                 )
             else:
-                from freetoken.models.wna16_banks import wna16_down_k_off
-                from freetoken.moe.fused_wna16 import fused_experts_wna16
+                # Called directly, not through the method's apply: that derives the compact routed
+                # set with another torch.unique, whose host sync would hold the CPU work back until
+                # the PCIe fetch above lands. CPU experts read a resident slot at weight 0.
+                from freetoken.layers.quantization.moe.base import limit_or_inf
+                from freetoken.moe.legacy_format import canonical_role
 
-                gpu_routes = fused_experts_wna16(
-                    hidden_states, t["gate_up"], t["gate_up_zero"], t["gate_up_scale"],
-                    t["down"], t["down_zero"], t["down_scale"], *args,
-                    down_k_off=wna16_down_k_off(t["down"].shape[-2] * 8), **common,
-                )
+                t = {canonical_role(n): v for n, v in zip(cache.bank_schema, cache.pool_bank_views(self.layer_id))}
+                expert_map = slots.view(-1).masked_fill(slots.view(-1) < 0, resident)
+                common = dict(expert_map=expert_map, reduce=False)
+                args = (topk_weights.masked_fill(on_cpu, 0), inverse.to(torch.int32), expert_map.numel(),
+                        self.activation, self.apply_router_weight_on_input, float(self.alpha), limit_or_inf(self))
+                if "gate_up_global" in t:
+                    from freetoken.moe.fused_nvfp4_tile import fused_experts_nvfp4_tile
+
+                    gpu_routes = fused_experts_nvfp4_tile(
+                        hidden_states, t["gate_up"], t["gate_up_scale"], t["gate_up_global"],
+                        t["down"], t["down_scale"], t["down_global"], *args, **common,
+                    )
+                else:
+                    from freetoken.models.wna16_banks import wna16_down_k_off
+                    from freetoken.moe.fused_wna16 import fused_experts_wna16
+
+                    gpu_routes = fused_experts_wna16(
+                        hidden_states, t["gate_up"], t["gate_up_zero"], t["gate_up_scale"],
+                        t["down"], t["down_zero"], t["down_scale"], *args,
+                        down_k_off=wna16_down_k_off(t["down"].shape[-2] * 8), **common,
+                    )
         t0 = time.perf_counter()
         n_cpu = cpu.forward(self.layer_id, cpu.x[:T], cpu.ids[:T], cpu.w[:T], cpu.y[:T])
         if cpu.stats is not None:
             gpu_busy = gpu_routes is not None and not torch.cuda.current_stream().query()
             cpu.record(self.layer_id, T, n_routed, n_fetch, n_cpu, time.perf_counter() - t0, gpu_busy)
+        if gpu_routes is not None and gpu_weights is not None:
+            from freetoken.kernel import ggml
+
+            return ggml.moe_weighted_sum_merge(gpu_routes, None, gpu_weights, cpu.y[:T])
         out = cpu.y[:T].to(hidden_states.device, non_blocking=True)
         if gpu_routes is not None:
             out = torch.sum(gpu_routes, dim=1, dtype=torch.float32).add_(out)
@@ -623,6 +687,7 @@ class OffloadMoELayer(MoELayer):
         pass through unmapped."""
         cache = self.offload_cache
         assert cache is not None
+        topk_ids = self._to_local_ids(topk_ids)
         if cache.prefill_overlap:
             views = self._wait_prefill_overlap(cache)
             out = self._expert_gemm(
@@ -631,7 +696,7 @@ class OffloadMoELayer(MoELayer):
                 topk_weights,
                 topk_ids,
                 views=views,
-                n=self.num_experts,
+                n=self._ep_count,
                 alphas=cache.alphas_for_layer(self.layer_id),
                 is_prefill=True,
             )
@@ -645,7 +710,7 @@ class OffloadMoELayer(MoELayer):
             topk_weights,
             topk_ids,
             views=cache.stage_views(self.layer_id, 0),
-            n=self.num_experts,
+            n=self._ep_count,
             alphas=cache.alphas_for_layer(self.layer_id),
             is_prefill=True,
         )

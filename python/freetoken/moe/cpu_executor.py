@@ -626,7 +626,12 @@ class CpuMoeExecutor:
             dtype = float_dtype(ggml_type) if float_dtype(ggml_type) is not None else torch.uint8
             if t.dtype != dtype or t.shape[-1] * t.element_size() != row_bytes(ggml_type, k):
                 raise ValueError(f"MoE layer {rep} {role} bank {tuple(t.shape)} {t.dtype} is not {type_name(ggml_type)} rows of {k} values")
-        types = {"gate_up_type": gate_up_type, "down_type": down_type}
+        types = {
+            "gate_up_type": gate_up_type,
+            "down_type": down_type,
+            "gate_up_stride": int(gate_up[rep].stride(0) * gate_up[rep].element_size()),
+            "down_stride": int(down[rep].stride(0) * down[rep].element_size()),
+        }
         if not scaled:
             return self._tables(gate_up=gate_up, down=down), types, (H, I)
         scales = banks["global"]

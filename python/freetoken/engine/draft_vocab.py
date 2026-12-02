@@ -39,16 +39,26 @@ class DraftVocabHead:
         self.start, self.count = start, count
         weight = lm_head.weight
         self.fp8 = weight.dtype == torch.float8_e4m3fn
-        # --mtp-head-fp8: a bf16 head's chosen rows are kept as fp8 per row (half the bytes every
-        # draft step reads; the draft only proposes, the target verifies each token)
-        if quantize is None:
-            from freetoken.env import ENV
+        segs = getattr(lm_head, "_ggml_segments", None)
+        if segs is not None and len(segs) == 1 and weight.dtype == torch.uint8:
+            from freetoken.layers.quantization.ggml_types import pad_rows
 
-            quantize = bool(ENV.MTP_HEAD_FP8)
-        self.quantize = quantize and not self.fp8 and weight.dtype == torch.bfloat16
-        dtype = torch.float8_e4m3fn if self.quantize else weight.dtype
-        # rows of THIS rank's shard; unused rows carry id -1 and are masked out
-        self.w = torch.zeros(size, weight.shape[1], dtype=dtype, device=device)
+            self.ggml_type: int | None = int(segs[0].ggml_type)
+            self.quantize = False
+            pad = pad_rows(self.ggml_type, lm_head.embedding_dim)
+            self.w = torch.zeros(size + pad, weight.shape[1], dtype=torch.uint8, device=device)
+        else:
+            self.ggml_type = None
+            # --mtp-head-fp8: a bf16 head's chosen rows are kept as fp8 per row (half the bytes every
+            # draft step reads; the draft only proposes, the target verifies each token)
+            if quantize is None:
+                from freetoken.env import ENV
+
+                quantize = bool(ENV.MTP_HEAD_FP8)
+            self.quantize = quantize and not self.fp8 and weight.dtype == torch.bfloat16
+            dtype = torch.float8_e4m3fn if self.quantize else weight.dtype
+            # rows of THIS rank's shard; unused rows carry id -1 and are masked out
+            self.w = torch.zeros(size, weight.shape[1], dtype=dtype, device=device)
         self.scale = torch.ones(size, dtype=torch.float32, device=device)
         self.ids = torch.full((size,), -1, dtype=torch.int32, device=device)
         self.counts = np.zeros(lm_head.num_embeddings, dtype=np.int64)
@@ -60,8 +70,7 @@ class DraftVocabHead:
 
     @staticmethod
     def supported(lm_head) -> bool:
-        """fp8 per-row (W8A16) or plain bf16/fp16 heads; tied or other formats keep the full
-        vocab."""
+        """fp8 per-row (W8A16), plain bf16/fp16, or single-segment quantized ggml heads."""
         if lm_head.tied_embedding is not None:
             return False
         w = getattr(lm_head, "weight", None)
@@ -70,6 +79,17 @@ class DraftVocabHead:
         if w.dtype == torch.float8_e4m3fn:
             s = getattr(lm_head, "weight_scale", None)
             return s is not None and s.dim() == 1 and s.shape[0] == w.shape[0]
+        if w.dtype == torch.uint8:
+            from freetoken.layers.quantization.ggml_types import is_quantized
+
+            segs = getattr(lm_head, "_ggml_segments", None)
+            return (
+                segs is not None
+                and len(segs) == 1
+                and is_quantized(segs[0].ggml_type)
+                and getattr(lm_head, "ggml_scale", None) is None
+                and getattr(lm_head, "bias", None) is None
+            )
         return w.dtype in (torch.bfloat16, torch.float16)
 
     # ------------------------------------------------------------------ device side
@@ -77,7 +97,11 @@ class DraftVocabHead:
     def local_logits(self, x: torch.Tensor) -> torch.Tensor:
         """fp32 logits [T, size] of this rank's rows of the set (column c is token ``ids[c]``;
         unused columns -inf). Graph-capturable."""
-        if self.fp8 or self.quantize:
+        if self.ggml_type is not None:
+            from freetoken.kernel import ggml
+
+            logits = ggml.mul_mat(self.w[: self.size], self.ggml_type, x)
+        elif self.fp8 or self.quantize:
             from freetoken.kernel.triton.fp8_pertensor_linear import fp8_pertensor_linear
 
             logits = fp8_pertensor_linear(x, self.w, self.scale)

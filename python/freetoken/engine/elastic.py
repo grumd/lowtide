@@ -54,6 +54,9 @@ class ElasticVram:
         prefill_min_tokens: int = 0,
         prefill_max_tokens: int = 0,
         prefill_bytes_per_token: int = 0,
+        pool_floors: list[int] | None = None,
+        pool_caps: list[int] | None = None,
+        pool_weights: list[float] | None = None,
     ) -> None:
         assert 0 < min_pages <= cap_pages and floor_slots <= cap_slots
         assert 0 <= prefill_min_tokens <= prefill_max_tokens
@@ -64,14 +67,22 @@ class ElasticVram:
         self.floor_slots = floor_slots
         self.cap_slots = cap_slots
         self.cap_pages = cap_pages
+        self.pool_floors = list(pool_floors) if pool_floors is not None else [floor_slots]
+        self.pool_caps = list(pool_caps) if pool_caps is not None else [cap_slots]
+        self.pool_weights = list(pool_weights) if pool_weights is not None else [1.0] * len(self.pool_floors)
+        self.pool_slots = list(self.pool_floors)
         # the page count KV may grow to; settled across ranks in finalize()
         self.limit_pages = cap_pages
         self.pages = min_pages
-        self.slots = floor_slots
         self.cache = None  # OffloadMoeCache, attached by the engine
         self.kv_pool = None  # the KV pool, attached by the engine (page moves)
         self._kv: List[Tuple[ElasticTensor, Callable[[int], list]]] = []
         self._banks: List[Tuple[ElasticTensor, int]] = []
+        self._pool_banks: List[List[Tuple[ElasticTensor, int, int]]] = [[] for _ in self.pool_floors]
+        self._stage: List[Tuple[ElasticTensor, int]] = []
+        self._stage_max_buffers = 0
+        self._stage_buffers = 0
+        self._stage_chunks = 0
         self.transitions = 0
         self.transition_ms = 0.0
         # the pool's own chunks (finalize), and the chunks KV plus the prefill workspace may use
@@ -90,6 +101,10 @@ class ElasticVram:
         self._keep_free = 0
         self._tp_group = None
 
+    @property
+    def slots(self) -> int:
+        return sum(self.pool_slots)
+
     # ------------------------------------------------------------- allocation hooks
     def kv_tier(self, role: str, shape, dtype: torch.dtype, intervals) -> torch.Tensor:
         """``mha_pool.elastic_tier_allocator`` hook: one page-scaled KV tier, zeroed as mapped."""
@@ -101,35 +116,107 @@ class ElasticVram:
 
     def bank(self, name: str, shape, dtype: torch.dtype) -> torch.Tensor:
         """``OffloadMoeCache.bank_alloc`` hook: one expert bank's slot cache."""
-        assert shape[0] == self.cap_slots, (name, shape, self.cap_slots)
+        return self.bank_pool(0, name, shape, dtype)
+
+    def bank_pool(
+        self, pool_id: int, name: str, shape, dtype: torch.dtype, tail_bytes: int = 0
+    ) -> torch.Tensor:
+        """Allocate one pool's typed bank cache with optional MMQ zero-tail reservation."""
+        assert shape[0] == self.pool_caps[pool_id], (name, shape, self.pool_caps[pool_id])
         row = math.prod(shape[1:]) * dtype.itemsize
-        need = count_chunks([(0, self.slots * row)], self.pool.chunk_bytes)
+        slots = self.pool_slots[pool_id]
+        need = count_chunks([(0, slots * row + tail_bytes)], self.pool.chunk_bytes)
         self.pool.create(max(0, need - self.pool.num_free))
-        t = ElasticTensor(self.pool, shape, dtype, [(0, self.slots * row)])
+        t = ElasticTensor(
+            self.pool, shape, dtype, [(0, slots * row + tail_bytes)], tail_bytes=tail_bytes
+        )
+        if tail_bytes > 0:
+            # MMQ over-reads into the next slot's leading blocks when K % 128 != 0; zero empty slots
+            # so recycled VMM chunks cannot supply fp16 NaN/Inf scales (0 * NaN = NaN).
+            t.zero_tail(0, slots * row + tail_bytes)
         self._banks.append((t, row))
+        self._pool_banks[pool_id].append((t, row, tail_bytes))
+        return t.tensor
+
+    def stage_bank(self, name: str, stage_bytes: int, max_buffers: int) -> torch.Tensor:
+        """Dedicated prefill staging buffer, unmapped (0 physical chunks) during decode."""
+        created = 1 if self.pool.num_free == 0 else 0
+        if created:
+            self.pool.create(created)
+        t = ElasticTensor(self.pool, (max_buffers * stage_bytes,), torch.uint8, [], allow_empty=True)
+        if created:
+            self.pool.release(created)
+        self._stage.append((t, stage_bytes))
+        self._stage_max_buffers = max(self._stage_max_buffers, max_buffers)
         return t.tensor
 
     # ------------------------------------------------------------- accounting
     def _kv_chunks(self, pages: int) -> int:
         return sum(t.count_required(fn(pages)) for t, fn in self._kv)
 
-    def _bank_chunks(self, slots: int) -> int:
-        return sum(t.count_required([(0, slots * row)]) for t, row in self._banks)
+    def _bank_chunks(self, slots: int | list[int]) -> int:
+        if isinstance(slots, int):
+            slots = [slots]
+        return sum(
+            t.count_required([(0, s * row + tail)])
+            for p, s in enumerate(slots)
+            for t, row, tail in self._pool_banks[p]
+        )
+
+    def _max_stage_chunks(self) -> int:
+        if not self._stage or self._stage_max_buffers == 0:
+            return 0
+        return sum(t.count_required([(0, self._stage_max_buffers * sb)]) for t, sb in self._stage)
+
+    def _max_pool_slots(
+        self, pages: int, handles: int | None = None, stage_chunks: int | None = None
+    ) -> list[int]:
+        """Most expert slots per pool that fit beside ``pages`` KV pages and ``stage_chunks``."""
+        sc = self._stage_chunks if stage_chunks is None else stage_chunks
+        budget = (self.pool.num_handles if handles is None else handles) - self._kv_chunks(pages) - sc
+        if len(self.pool_floors) == 1:
+            lo, hi = self.pool_floors[0], self.pool_caps[0]
+            if self._bank_chunks([lo]) > budget:
+                raise RuntimeError(f"{pages} KV pages leave no room for {lo} expert slots")
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if self._bank_chunks([mid]) <= budget:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            return [lo]
+        if self._bank_chunks(self.pool_floors) > budget:
+            raise RuntimeError(
+                f"{pages} KV pages leave no room for {sum(self.pool_floors)} floor expert slots"
+            )
+        lo_a, hi_a = 0.0, max(c / max(w, 1e-9) for c, w in zip(self.pool_caps, self.pool_weights)) + 1.0
+        for _ in range(40):
+            mid_a = 0.5 * (lo_a + hi_a)
+            cand = [
+                min(cap, max(fl, int(mid_a * w)))
+                for fl, cap, w in zip(self.pool_floors, self.pool_caps, self.pool_weights)
+            ]
+            if self._bank_chunks(cand) <= budget:
+                lo_a = mid_a
+            else:
+                hi_a = mid_a
+        slots = [
+            min(cap, max(fl, int(lo_a * w)))
+            for fl, cap, w in zip(self.pool_floors, self.pool_caps, self.pool_weights)
+        ]
+        while True:
+            open_ = [p for p, cap in enumerate(self.pool_caps) if slots[p] < cap]
+            if not open_:
+                break
+            p = min(open_, key=lambda j: (slots[j] / max(self.pool_weights[j], 1e-9), j))
+            slots[p] += 1
+            if self._bank_chunks(slots) > budget:
+                slots[p] -= 1
+                break
+        return slots
 
     def _max_slots(self, pages: int, handles: int | None = None) -> int:
-        """Most expert slots that fit beside ``pages`` KV pages in ``handles`` chunks (default:
-        the whole pool, lent chunks included)."""
-        budget = (self.pool.num_handles if handles is None else handles) - self._kv_chunks(pages)
-        lo, hi = self.floor_slots, self.cap_slots
-        if self._bank_chunks(lo) > budget:
-            raise RuntimeError(f"{pages} KV pages leave no room for {lo} expert slots")
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            if self._bank_chunks(mid) <= budget:
-                lo = mid
-            else:
-                hi = mid - 1
-        return lo
+        return sum(self._max_pool_slots(pages, handles))
 
     def _pages_within(self, chunks: int) -> int:
         """Most KV pages (at least ``min_pages``) whose chunks fit in ``chunks``."""
@@ -152,7 +239,14 @@ class ElasticVram:
     def bytes_per(self) -> tuple[int, int]:
         """(KV bytes per page, expert bytes per slot) as mapped, for reports."""
         kv = sum(t.nbytes for t, _ in self._kv) // max(1, self.cap_pages + 1)
-        return kv, sum(row for _, row in self._banks)
+        if len(self._pool_banks) == 1:
+            return kv, sum(row for _, row, _ in self._pool_banks[0])
+        total_w = sum(self.pool_weights) or 1.0
+        slot_b = sum(
+            (w / total_w) * sum(row for _, row, _ in pb)
+            for w, pb in zip(self.pool_weights, self._pool_banks)
+        )
+        return kv, int(slot_b)
 
     # ------------------------------------------------------------- transitions
     def finalize(self, free_bytes: int, reserve_bytes: int, keep_free_bytes: int, tp_group) -> None:
@@ -168,7 +262,10 @@ class ElasticVram:
         self.pool.create(spare // self.pool.chunk_bytes)
         self.base = self.pool.num_handles
         kv, cb = self._kv_chunks(self.cap_pages), self.pool.chunk_bytes
-        settled = torch.tensor([self.base - self._bank_chunks(self.floor_slots), kv, -kv, cb, -cb], dtype=torch.int64)
+        settled = torch.tensor(
+            [self.base - self._bank_chunks(self.pool_floors) - self._max_stage_chunks(), kv, -kv, cb, -cb],
+            dtype=torch.int64,
+        )
         if tp_group is not None:
             # bank shards may differ in size, so the room is the smallest rank's; the chunk sizes and
             # page limits computed from it are the same on every rank only if their KV is
@@ -181,7 +278,7 @@ class ElasticVram:
         self.limit_pages = self._pages_within(self.room)
         self._tp_group = tp_group
         self._keep_free = keep_free_bytes
-        self._resize(self.pages, self._max_slots(self.pages))
+        self._resize(self.pages, self._max_pool_slots(self.pages))
         kv_page, slot = self.bytes_per()
         logger.info_rank0(
             f"Elastic VRAM: {self.pool.num_handles * cb / 2**30:.2f} GiB pool "
@@ -198,7 +295,7 @@ class ElasticVram:
         old = self.pages
         new = min(self._page_limit(), old + -(-max(need_pages, 1) // self.step_pages) * self.step_pages)
         if new > old:
-            self._resize(new, self._max_slots(new))
+            self._resize(new, self._max_pool_slots(new))
         return old, self.pages
 
     def shrink(self, pages: int) -> None:
@@ -206,7 +303,7 @@ class ElasticVram:
         the experts."""
         assert self.min_pages <= pages <= self.pages
         if pages < self.pages:
-            self._resize(pages, self._max_slots(pages))
+            self._resize(pages, self._max_pool_slots(pages))
 
     # ------------------------------------------------------------- prefill workspace
     def _workspace_chunks(self, tokens: int) -> int:
@@ -239,7 +336,7 @@ class ElasticVram:
         torch.cuda.synchronize(self.device)  # the batch in flight; GPU time, not the transition's
         t0, old_slots = time.perf_counter(), self.slots
         handles = self.base - want
-        self._resize(self.pages, self._max_slots(self.pages, handles), log=False)
+        self._resize(self.pages, self._max_pool_slots(self.pages, handles), log=False)
         self.pool.release(self.pool.num_handles - handles)
         lent, self.lent, self.taken = self.lent, 0, want
         logger.info_rank0(
@@ -272,7 +369,7 @@ class ElasticVram:
         torch.cuda.synchronize(self.device)  # the batch in flight; GPU time, not the transition's
         t0, old_slots, given = time.perf_counter(), self.slots, self.taken
         if end_lend:
-            self._resize(self.pages, self._max_slots(self.pages, self.base - self.taken), log=False)
+            self._resize(self.pages, self._max_pool_slots(self.pages, self.base - self.taken), log=False)
             self.pool.release(self.lent)
             given, self.lent = -self.lent, 0
         else:
@@ -283,11 +380,11 @@ class ElasticVram:
                 free = torch.cuda.mem_get_info(self.device)[0]
                 n = (free - self._keep_free - _LEND_DECODE_MARGIN) // self.pool.chunk_bytes
                 # no further than the bank reservations reach
-                n = min(n, self._kv_chunks(self.pages) + self._bank_chunks(self.cap_slots) - self.pool.num_handles)
+                n = min(n, self._kv_chunks(self.pages) + self._bank_chunks(self.pool_caps) - self.pool.num_handles)
                 if n > 0:
                     self.pool.create(n)
                     self.lent = n
-            self._resize(self.pages, self._max_slots(self.pages), log=False)
+            self._resize(self.pages, self._max_pool_slots(self.pages), log=False)
         if self.slots != old_slots:
             what = [f"return {given} chunks"] if given > 0 else [f"end lend of {-given} chunks"] if given else []
             what += [f"lend {self.lent} chunks"] if self.lent else []
@@ -329,17 +426,50 @@ class ElasticVram:
         if getattr(self.kv_pool, "tiered", False):
             self.kv_pool.move_host_pages(src, dst)  # --kv-tier: the K/V pages are in host RAM
 
-    def _resize(self, pages: int, slots: int, log: bool = True) -> None:
+    def acquire_stage(self, num_buffers: int) -> None:
+        """Map ``num_buffers`` dedicated prefill staging buffers on demand, borrowing chunks from
+        the expert pools for the duration of the streamed prefill."""
+        if not self._stage or self._stage_buffers >= num_buffers:
+            return
+        need = sum(t.count_required([(0, num_buffers * sb)]) for t, sb in self._stage)
+        torch.cuda.synchronize(self.device)
+        target = self._max_pool_slots(self.pages, stage_chunks=need)
+        self._resize(self.pages, target, log=False)
+        for t, sb in self._stage:
+            t.set_required([(0, num_buffers * sb)])
+        self._stage_buffers = num_buffers
+        self._stage_chunks = need
+
+    def release_stage(self) -> None:
+        """Unmap the dedicated prefill staging buffers and return their chunks to the experts."""
+        if self._stage_buffers == 0:
+            return
+        torch.cuda.synchronize(self.device)
+        for t, _ in self._stage:
+            t.set_required([])
+        self._stage_buffers = 0
+        self._stage_chunks = 0
+        target = self._max_pool_slots(self.pages)
+        if target != self.pool_slots:
+            self._resize(self.pages, target, log=False)
+
+    def _resize(self, pages: int, slots: int | list[int], log: bool = True) -> None:
         t0 = time.perf_counter()
-        old_pages, old_slots = self.pages, self.slots
+        target = [slots] if isinstance(slots, int) else list(slots)
+        old_pages, old_slots = self.pages, list(self.pool_slots)
+        old_total, new_total = sum(old_slots), sum(target)
         torch.cuda.synchronize(self.device)
         moved = 0
         # release first so the freed handles can back the other side
-        if slots < old_slots:
-            moved = self.cache.shrink_active(slots) if self.cache is not None else 0
+        if any(n < o for n, o in zip(target, old_slots)):
+            if self.cache is not None:
+                moved = self.cache.shrink_active(target if len(target) > 1 else target[0])
             torch.cuda.synchronize(self.device)  # the compaction copies read rows about to go
-            for t, row in self._banks:
-                t.set_required([(0, slots * row)])
+            for p, (n, o) in enumerate(zip(target, old_slots)):
+                if n < o:
+                    for t, row, tail in self._pool_banks[p]:
+                        t.set_required([(0, n * row + tail)])
+                        t.zero_tail(n * row, tail)
         if pages != old_pages:
             # --kv-tier: the K/V of these pages is host RAM, taken and given back with them, and
             # the block cache uses what a pool this size can fill
@@ -350,13 +480,17 @@ class ElasticVram:
                 t.set_required(fn(pages))
             if tier_resize is not None and pages > old_pages:
                 tier_resize(pages)
-        if slots > old_slots:
-            for t, row in self._banks:
-                t.set_required([(0, slots * row)])
+        if any(n > o for n, o in zip(target, old_slots)):
+            for p, (n, o) in enumerate(zip(target, old_slots)):
+                if n > o:
+                    for t, row, tail in self._pool_banks[p]:
+                        t.set_required([(0, n * row + tail)])
+                        if tail > 0:
+                            t.zero_tail(o * row, (n - o) * row + tail)
             if self.cache is not None:
-                self.cache.grow_active(slots)
+                self.cache.grow_active(target if len(target) > 1 else target[0])
         torch.cuda.synchronize(self.device)
-        self.pages, self.slots = pages, slots
+        self.pages, self.pool_slots = pages, target
         group = getattr(self, "_tp_group", None)
         if group is not None and old_pages != pages:
             seen = torch.tensor([pages, -pages], dtype=torch.int64)
@@ -366,11 +500,11 @@ class ElasticVram:
         ms = (time.perf_counter() - t0) * 1e3
         self.transitions += 1
         self.transition_ms += ms
-        if log and (old_pages != pages or old_slots != slots):
+        if log and (old_pages != pages or old_total != new_total):
             host = getattr(self.kv_pool, "host_kv_bytes", 0)  # --kv-tier: this rank's K/V in host RAM
             logger.info_rank0(
                 f"elastic: kv {old_pages}->{pages} pages{f' ({host / 2**30:.2f} GiB of host RAM)' if host else ''}, "
-                f"experts {old_slots}->{slots} slots{f' ({moved} kept)' if moved else ''}, {ms:.1f} ms"
+                f"experts {old_total}->{new_total} slots{f' ({moved} kept)' if moved else ''}, {ms:.1f} ms"
             )
 
     def stats(self) -> dict:

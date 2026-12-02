@@ -462,8 +462,8 @@ def load_expert_banks(
             logger.info_rank0(f"expert banks: FTW fast path (FTW checkpoint {model_path})")
             return banks
 
-    if pooled:
-        raise ValueError("--moe-vram-only needs an FTW checkpoint with expert banks (see `ft checkpoint`)")
+    if pooled and not (method is not None and method.kind is QuantKind.GGUF):
+        raise ValueError("--moe-vram-only needs an FTW or GGUF checkpoint with expert banks (see `ft checkpoint`)")
 
     if parallel and not _PARALLEL_READER_SUPPORTED:
         logger.warning_rank0(
@@ -499,10 +499,17 @@ def load_expert_banks(
         if mixed:
             return _mixed_expert_banks(model_path, model_config, layer_methods, device, dummy, par, workers, chunk, layer_sink)
         if method is not None and method.kind is QuantKind.GGUF:
+            from freetoken.distributed import get_tp_info
             from freetoken.models.gguf.experts import load_gguf_expert_banks
 
+            tp = get_tp_info()
             # each layer keeps its own ggml types, so the banks come from the file, not from one method's layout
-            return load_gguf_expert_banks(model_path, model_config.num_moe_layers, first_layer=model_config.first_k_dense_replace, dummy=dummy, device=device if resident else None)
+            return load_gguf_expert_banks(
+                model_path, model_config.num_moe_layers,
+                first_layer=model_config.first_k_dense_replace, dummy=dummy,
+                device=device if resident else None, tp_rank=tp.rank, tp_size=tp.size,
+                pooled=pooled,
+            )
         if method is None:
             raise ValueError("the experts of a raw checkpoint are packed by the offload layers' MoE quant method; pass method=")
         return _method_expert_banks(model_path, model_config, method, device, dummy, par, workers, chunk, layer_sink, resident)

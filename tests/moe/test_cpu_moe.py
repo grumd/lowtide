@@ -1483,3 +1483,86 @@ def test_nvfp4_tiled_pooled_high_expert_ids_and_epilogues():
         rel = (got - ref).abs().max() / (ref.abs().max() + 1e-6)
         assert rel < 2e-4, f"step={step} pooled high ids rel={rel.item()}"
 
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("qtype_name", ["Q4_0", "Q4_K", "IQ4_XS", "Q2_0", "IQ2_XXS", "IQ3_XXS", "Q5_1", "Q5_K", "IQ4_NL", "Q8_0"])
+def test_gguf_cpu_prefill_and_hybrid_parity(qtype_name):
+    import numpy as np
+    from freetoken.kernel import ggml, ggml_cpu
+    from freetoken.layers.quantization.ggml_types import block_size, row_bytes
+    from freetoken.layers.quantization.moe.base import ExpertView, MoEConfig
+    from freetoken.layers.quantization.moe.gguf import GgmlMoEKernel
+    from freetoken.layers.quantization.scheme import gguf_scheme
+    from freetoken.moe.wna16_cpu_prefill import GgufCpuPrefill
+    from freetoken.third_party.gguf import GGMLQuantizationType as QType
+
+    if ggml_cpu.select() is None:
+        pytest.skip("requires x86-64 ggml-cpu kernels")
+    qtype = int(getattr(QType, qtype_name))
+    E, H, I, T, K = 8, 256, 256, 64, 3
+    rng = np.random.default_rng(77)
+
+    def make_bank(rows, k):
+        rb = row_bytes(qtype, k)
+        if qtype == int(QType.Q4_0):
+            from freetoken.third_party.gguf import quants
+
+            w = rng.normal(0, 0.05, (E, rows, k)).astype(np.float32)
+            return torch.from_numpy(quants.quantize(w, QType.Q4_0).view(np.uint8).reshape(E, rows, rb))
+        bs = block_size(qtype)
+        bb = row_bytes(qtype, bs)
+        b = rng.integers(0, 256, (E, rows, k // bs, bb), dtype=np.uint8)
+        b[..., 0] = 0x00
+        b[..., 1] = 0x18
+        if qtype in (int(QType.Q4_K), int(QType.Q5_K), int(QType.Q5_1)):
+            b[..., 2] = 0x00
+            b[..., 3] = 0x18
+        return torch.from_numpy(b.reshape(E, rows, rb))
+
+    def to_gpu_bank(cpu_t, rows, k):
+        rb = row_bytes(qtype, k)
+        flat = torch.zeros(E * rows + 1, rb, dtype=torch.uint8, device="cuda")
+        flat[: E * rows].copy_(cpu_t.view(E * rows, rb))
+        return flat[: E * rows].view(E, rows, rb)
+
+    gu_cpu = make_bank(2 * I, H)
+    dn_cpu = make_bank(H, I)
+    gu_gpu = to_gpu_bank(gu_cpu, 2 * I, H)
+    dn_gpu = to_gpu_bank(dn_cpu, H, I)
+
+    scheme = gguf_scheme((qtype, qtype, qtype))
+    cfg = MoEConfig(num_experts=E, hidden=H, intermediate=I, top_k=K, scheme=scheme, activation="silu")
+    kernel = GgmlMoEKernel()
+    layer = SimpleNamespace(
+        activation="silu", alpha=1.0, limit=None, has_bias=False,
+        apply_router_weight_on_input=False, quant_method=SimpleNamespace(cfg=cfg),
+    )
+    view = ExpertView({"gate_up": gu_gpu, "down": dn_gpu})
+
+    x_gpu = (torch.randn(T, H, device="cuda", dtype=torch.bfloat16) / 4)
+    ids_gpu = torch.randint(0, E, (T, K), dtype=torch.int32, device="cuda")
+    w_gpu = torch.full((T, K), 1.0 / K, dtype=torch.float32, device="cuda")
+
+    ref = kernel.apply(layer, x_gpu, w_gpu, ids_gpu, view, is_prefill=True).float()
+
+    cpu_pf = GgufCpuPrefill(hidden=H, inter=I, num_experts=E, top_k=K, max_tokens=T, threads=4, cpus=[], activation="silu")
+    cpu_pf.set_layer(0, {"gate_up": gu_cpu, "down": dn_cpu}, gate_up_type=qtype, down_type=qtype)
+
+    # 1. All-CPU prefill
+    cpu_pf.x[:T].copy_(x_gpu.cpu())
+    cpu_pf.ids[:T].copy_(ids_gpu.cpu())
+    cpu_pf.w[:T].copy_(w_gpu.cpu())
+    cpu_pf.forward(0, cpu_pf.x[:T], cpu_pf.ids[:T], cpu_pf.w[:T], cpu_pf.y[:T])
+    rel_rms_all = ((cpu_pf.y[:T].cuda() - ref).square().mean().sqrt() / (ref.square().mean().sqrt() + 1e-6)).item()
+    assert rel_rms_all < 2e-2, f"{qtype_name} all-CPU rel-RMS={rel_rms_all}"
+
+    # 2. 50/50 hybrid GPU + CPU prefill
+    gpu_ids = torch.where(ids_gpu < E // 2, ids_gpu, -1)
+    cpu_ids = torch.where(ids_gpu >= E // 2, ids_gpu, -1)
+    cpu_pf.ids[:T].copy_(cpu_ids.cpu())
+    cpu_pf.forward(0, cpu_pf.x[:T], cpu_pf.ids[:T], cpu_pf.w[:T], cpu_pf.y[:T])
+    gpu_y, gpu_w = kernel.prefill_partial(layer, x_gpu, w_gpu, gpu_ids, view)
+    hybrid_out = ggml.moe_weighted_sum_merge(gpu_y, None, gpu_w, cpu_pf.y[:T]).float()
+    rel_rms_hyb = ((hybrid_out - ref).square().mean().sqrt() / (ref.square().mean().sqrt() + 1e-6)).item()
+    assert rel_rms_hyb < 2e-2, f"{qtype_name} hybrid rel-RMS={rel_rms_hyb}"
+

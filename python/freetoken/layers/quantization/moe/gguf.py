@@ -6,10 +6,24 @@ import math
 
 import torch
 
-from ..ggml_types import NVFP4, float_dtype, is_quantized, row_bytes, type_name
+from typing import Iterable
+
+from ..ggml_types import NVFP4, can_raw_shard_cols, float_dtype, is_quantized, row_bytes, type_name
 from ..registry import LayerKind, register_method
 from ..scheme import QuantKind, gguf_types
 from .base import BankSpec, ExpertView, MoEConfig, MoEKernel, MoEMethod, gated_epilogue_reason, is_resident, limit_or_inf
+
+
+def gguf_use_expert_parallel(
+    down_types: Iterable[int], intermediate: int, tp_size: int, *, has_bias: bool = False
+) -> bool:
+    """Use TP-on-I when every layer's down projection slices on packed block boundaries; else EP."""
+    if tp_size <= 1:
+        return False
+    if has_bias or intermediate % tp_size != 0:
+        return True
+    local_i = intermediate // tp_size
+    return any(not can_raw_shard_cols(t, local_i) for t in down_types)
 
 
 
@@ -72,20 +86,33 @@ def float_mul_mat_id(w: torch.Tensor, x: torch.Tensor, ids: torch.Tensor, topk_w
 class GgmlMoEKernel(MoEKernel):
     name = "ggml"
     cpu_format = "gguf"
+    slot_prefill = True
     supports_inactive_slots = True
 
     def unusable_reason(self, cfg: MoEConfig) -> str | None:
+        if cfg.tp_size > 1:
+            if cfg.expert_parallel:
+                if cfg.num_experts % cfg.tp_size != 0:
+                    return f"GGUF expert parallelism requires num_experts ({cfg.num_experts}) divisible by tp_size ({cfg.tp_size})"
+            else:
+                _, down_type = expert_types(cfg)
+                if cfg.intermediate % cfg.tp_size != 0 or not can_raw_shard_cols(down_type, cfg.local_intermediate):
+                    return (
+                        f"GGUF TP-on-I requires intermediate ({cfg.intermediate}) / tp_size ({cfg.tp_size}) "
+                        f"aligned to {type_name(down_type)} blocks"
+                    )
         if not is_quantized(expert_types(cfg)[0]):
             reason = gated_epilogue_reason(cfg)
             if reason:
                 return f"float GGUF experts run on the bf16 fused MoE: {reason}"
         if cfg.has_bias and cfg.decode_target != "gpu":
             return "gpt-oss per-expert biases have no CPU executor format; decode must run on the GPU"
-        return self._common_reject(cfg, tp_ok=False, cpu_ok=True, plain_silu_only=False, bias_ok=True)
+        return self._common_reject(cfg, tp_ok=True, cpu_ok=True, plain_silu_only=False, bias_ok=True)
 
     def layout(self, cfg: MoEConfig) -> dict[str, BankSpec]:
         gate_up, down = expert_types(cfg)
-        i, h = cfg.local_intermediate, cfg.hidden
+        i = cfg.intermediate if cfg.expert_parallel else cfg.local_intermediate
+        h = cfg.hidden
         bf16 = float_dtype(gate_up) is not None and float_dtype(down) is not None
         banks = {"gate_up": _bank_spec(gate_up, 2 * i, h, bf16), "down": _bank_spec(down, h, i, bf16)}
         if cfg.scheme.weight.scale is not None:
@@ -99,74 +126,163 @@ class GgmlMoEKernel(MoEKernel):
         return banks
 
     def pack(self, pieces, cfg: MoEConfig, out):
-        i = cfg.local_intermediate
+        i = cfg.intermediate
         out["gate_up"][:, :i].copy_(pieces["gate"])
         out["gate_up"][:, i:].copy_(pieces["up"])
         out["down"].copy_(pieces["down"])
         return {}
 
-    def apply(self, layer, x, topk_weights, topk_ids, view: ExpertView, *, is_prefill: bool):
+    @staticmethod
+    def tile_decodes(layer) -> bool:
+        """Whether ``decode_overlapped`` / CPU-assisted decode can serve ``layer``."""
+        return not layer.apply_router_weight_on_input and not layer.has_bias
+
+    def _run_routes(
+        self,
+        layer,
+        x,
+        topk_weights,
+        ids: torch.Tensor,
+        view: ExpertView,
+        *,
+        is_prefill: bool,
+        inactive: bool,
+        xq: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
+        active_count: torch.Tensor | None = None,
+        preserve_inactive: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         from freetoken.kernel import ggml
         from freetoken.layers.activation import gated_act_and_mul
 
         cfg = layer.quant_method.cfg
         gate_up_type, down_type = expert_types(cfg)
-        if not is_quantized(gate_up_type) and not is_quantized(down_type):
-            return self._apply_float(layer, x, topk_weights, topk_ids, view, gate_up_type, is_prefill=is_prefill)
         assert not layer.apply_router_weight_on_input, "GGUF experts apply the router weights on the output"
-        ids = topk_ids.to(torch.int32)
-        inactive = not is_prefill and cfg.decode_target == "hybrid"  # only hybrid decode hands over -1 routes
+        ids = ids if ids.dtype == torch.int32 else ids.to(torch.int32)
         gate_up = view.tensors["gate_up"]
-        # a float half runs on the fused MoE's grouped GEMM, with its config for this layer's shape
-        config = None
-        if not (is_quantized(gate_up_type) and is_quantized(down_type)) and (is_prefill or is_resident(layer)):
-            from freetoken.moe.fused import try_get_optimal_moe_config
-
-            e, inter_size, hidden = gate_up.shape[0], cfg.local_intermediate, cfg.hidden
-            config = try_get_optimal_moe_config((e, 2 * inter_size, hidden), (e, hidden, inter_size), ids.shape[1], x.shape[0])
-
-        def mul_mat_id(w: torch.Tensor, ggml_type: int, a: torch.Tensor) -> torch.Tensor:
-            if is_quantized(ggml_type):
-                return ggml.mul_mat_id(w, ggml_type, a, ids, inactive=inactive)
-            # the bf16 kernels read every route's slot: an inactive one reads slot 0 and gets weight 0
-            return float_mul_mat_id(w, a, ids.clamp_min(0), topk_weights, config)
-
-        # llama.cpp's build_moe_ffn: each NVFP4 GEMM result times the expert's weight_scale_2 (before
-        # its bias), gate and up before the glu, down before the routing weight
         scales = view.tensors.get("global")
         gate_up_scales = scales if scales is not None and gate_up_type == NVFP4 else None
         down_scales = scales if scales is not None and down_type == NVFP4 else None
-        # the per-expert biases (gpt-oss) add around the gated activation, as in llama.cpp's build_moe_ffn;
-        # the view indexes them by slot id on the decode path and by expert id on prefill / resident
         gate_up_bias = view.tensors.get("gate_up_bias")
         down_bias = view.tensors.get("down_bias")
+        both_quant = is_quantized(gate_up_type) and is_quantized(down_type)
+        # Only launch clamp_min / >= 0 kernels when bias, non-MMVQ scales, or float experts need them.
+        need_safe = (
+            not both_quant
+            or gate_up_bias is not None
+            or down_bias is not None
+            or gate_up_scales is not None
+            or down_scales is not None
+        )
+        safe_ids = ids.clamp_min(0) if (inactive and need_safe) else ids
+        active_mask = (ids >= 0).unsqueeze(-1) if (inactive and (not both_quant or gate_up_bias is not None or down_bias is not None)) else None
+        # a float half runs on the fused MoE's grouped GEMM, with its config for this layer's shape
+        config = None
+        if not both_quant and (is_prefill or is_resident(layer)):
+            from freetoken.moe.fused import try_get_optimal_moe_config
+
+            e, inter_size, hidden = gate_up.shape[0], gate_up.shape[1] // 2, cfg.hidden
+            config = try_get_optimal_moe_config((e, 2 * inter_size, hidden), (e, hidden, inter_size), ids.shape[1], x.shape[0])
+
+        n_local = cfg.num_experts // cfg.tp_size if cfg.expert_parallel else cfg.num_experts
+        active_experts = n_local if (is_prefill and gate_up.shape[0] > n_local) else 0
+
+        def mul_mat_id(w: torch.Tensor, ggml_type: int, a: torch.Tensor, *, dst=None, axq=None) -> torch.Tensor:
+            if is_quantized(ggml_type):
+                return ggml.mul_mat_id(
+                    w, ggml_type, a, ids, inactive=inactive, out=dst, xq=axq,
+                    active_count=active_count, preserve_inactive=preserve_inactive,
+                    active_experts=active_experts,
+                )
+            res = float_mul_mat_id(w, a, safe_ids, topk_weights, config)
+            if active_mask is not None:
+                res.masked_fill_(~active_mask, 0)
+            return res
+
         glu = fused_glu(layer)
-        small = x.shape[0] <= min(ggml.mmvq_max_tokens(t) for t in (gate_up_type, down_type) if is_quantized(t))
+        q_types = [t for t in (gate_up_type, down_type) if is_quantized(t)]
+        small = bool(q_types) and x.shape[0] <= min(ggml.mmvq_max_tokens(t) for t in q_types)
         if glu is not None and small and is_quantized(gate_up_type) and gate_up_bias is None:
             gu = (None, None) if gate_up_scales is None else (gate_up_scales[:, 0], gate_up_scales[:, 1])
-            inter = ggml.mul_mat_id_glu(gate_up, gate_up_type, x, ids, *glu, *gu)
+            inter = ggml.mul_mat_id_glu(
+                gate_up, gate_up_type, x, ids, *glu, *gu,
+                xq=xq, active_count=active_count, preserve_inactive=preserve_inactive,
+            )
         else:
-            h = mul_mat_id(gate_up, gate_up_type, x)
+            h = mul_mat_id(gate_up, gate_up_type, x, axq=xq)
             t, k, two_i = h.shape
             if gate_up_scales is not None:
-                h.view(t, k, 2, two_i // 2).mul_(gate_up_scales[ids, :2].unsqueeze(-1))
+                h.view(t, k, 2, two_i // 2).mul_(gate_up_scales[safe_ids, :2].unsqueeze(-1))
             if gate_up_bias is not None:
-                h.add_(gate_up_bias[ids])
+                b = gate_up_bias[safe_ids]
+                h.add_(b * active_mask if active_mask is not None else b)
             inter = torch.empty(t, k, two_i // 2, dtype=h.dtype, device=h.device)
             gated_act_and_mul(layer.activation, h.view(-1, two_i), inter.view(-1, two_i // 2), alpha=float(layer.alpha), limit=limit_or_inf(layer))
             del h  # free the gate_up output before the down GEMM allocates its own
-        if down_scales is not None and x.shape[0] <= ggml.mmvq_max_tokens(down_type):
-            y = ggml.mul_mat_id(view.tensors["down"], down_type, inter, ids, scale=down_scales[:, 2], inactive=inactive)
+        if down_scales is not None and is_quantized(down_type) and x.shape[0] <= ggml.mmvq_max_tokens(down_type):
+            y = ggml.mul_mat_id(
+                view.tensors["down"], down_type, inter, ids, scale=down_scales[:, 2], inactive=inactive,
+                out=out, active_count=active_count, preserve_inactive=preserve_inactive,
+            )
         else:
-            y = mul_mat_id(view.tensors["down"], down_type, inter)
+            y = mul_mat_id(view.tensors["down"], down_type, inter, dst=out)
             if down_scales is not None and down_bias is not None:
-                # the bias adds after weight_scale_2, so the scale cannot fold into the routing weights
-                y.mul_(down_scales[ids, 2].unsqueeze(-1))
+                y.mul_(down_scales[safe_ids, 2].unsqueeze(-1))
             elif down_scales is not None:
-                topk_weights = topk_weights * down_scales[ids, 2]
+                topk_weights = topk_weights * down_scales[safe_ids, 2]
         if down_bias is not None:
-            y.add_(down_bias[ids])
-        return ggml.moe_weighted_sum(y, topk_weights)
+            b = down_bias[safe_ids]
+            y.add_(b * active_mask if active_mask is not None else b)
+        return y, topk_weights
+
+    def apply(self, layer, x, topk_weights, topk_ids, view: ExpertView, *, is_prefill: bool):
+        from freetoken.kernel import ggml
+
+        cfg = layer.quant_method.cfg
+        gate_up_type, down_type = expert_types(cfg)
+        if not is_quantized(gate_up_type) and not is_quantized(down_type):
+            return self._apply_float(layer, x, topk_weights, topk_ids, view, gate_up_type, is_prefill=is_prefill)
+        inactive = (not is_prefill and cfg.decode_target == "hybrid") or getattr(layer, "expert_parallel", False)
+        y, eff_w = self._run_routes(layer, x, topk_weights, topk_ids, view, is_prefill=is_prefill, inactive=inactive)
+        return ggml.moe_weighted_sum(y, eff_w)
+
+    def decode_overlapped(self, layer, x, topk_weights, topk_ids, view: ExpertView, copy, start, join, cpu_y=None, cpu_wait=None):
+        """Decode while this step's expert copy runs: ``start()`` launches it, resident hits compute,
+        ``join()`` waits for it, then fetched misses compute; all routes + ``cpu_y`` merge in fp32."""
+        from freetoken.kernel import ggml
+
+        if not self.tile_decodes(layer):
+            return None
+        start()
+        ids = topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)
+        hit_ids, miss_ids = ggml.split_hit_miss_ids(ids, copy[0], copy[1])
+        cfg = layer.quant_method.cfg
+        gate_up_type, down_type = expert_types(cfg)
+        both_quant = is_quantized(gate_up_type) and is_quantized(down_type)
+        mmvq_fast = both_quant and x.shape[0] <= min(ggml.mmvq_max_tokens(gate_up_type), ggml.mmvq_max_tokens(down_type))
+        xq = ggml.quantize_q8_1(x) if mmvq_fast else None
+        y_hit, _ = self._run_routes(layer, x, topk_weights, hit_ids, view, is_prefill=False, inactive=True, xq=xq)
+        join()
+        if mmvq_fast:
+            # In-place into y_hit: exits immediately when num_copy == 0, else writes only miss routes.
+            self._run_routes(
+                layer, x, topk_weights, miss_ids, view, is_prefill=False, inactive=True,
+                xq=xq, out=y_hit, active_count=copy[1], preserve_inactive=True,
+            )
+            y_miss = None
+        else:
+            y_miss, _ = self._run_routes(layer, x, topk_weights, miss_ids, view, is_prefill=False, inactive=True)
+        scales = view.tensors.get("global")
+        eff_w = topk_weights
+        if scales is not None and down_type == NVFP4 and not mmvq_fast:
+            eff_w = topk_weights * scales[ids.clamp_min(0), 2]
+        if cpu_wait is not None:
+            cpu_wait()
+        return ggml.moe_weighted_sum_merge(y_hit, y_miss, eff_w, cpu_y)
+
+    def prefill_partial(self, layer, x, topk_weights, topk_ids, view: ExpertView) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute GPU-assigned routes for hybrid CPU prefill, leaving ``-1`` routes as zeros."""
+        return self._run_routes(layer, x, topk_weights, topk_ids, view, is_prefill=True, inactive=True)
 
     @staticmethod
     def _apply_float(layer, x, topk_weights, topk_ids, view: ExpertView, ggml_type: int, *, is_prefill: bool):
@@ -177,6 +293,8 @@ class GgmlMoEKernel(MoEKernel):
         if gate_up.dtype != x.dtype:
             raise NotImplementedError(f"GGUF {type_name(ggml_type)} experts need {gate_up.dtype} activations, got {x.dtype}")
         impl = fused_experts_impl if is_prefill or is_resident(layer) else fused_experts_decode_impl
+        if getattr(layer, "expert_parallel", False):
+            topk_weights = topk_weights.masked_fill(topk_ids < 0, 0.0)
         topk_ids = topk_ids.clamp_min(0)  # as in apply: inactive routes read slot 0 with weight 0
         return impl(
             x, gate_up, down, topk_weights, topk_ids, layer.activation, layer.apply_router_weight_on_input,

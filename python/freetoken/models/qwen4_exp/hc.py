@@ -47,6 +47,18 @@ def _mxfp8_gemv(linear: LinearReplicated) -> bool:
     return linear.bias is None and type(linear.quant_method.kernel).__name__ == "OnlineMxfp8LinearKernel"
 
 
+def _q8_0_ggml(linear: LinearReplicated) -> bool:
+    """Whether ``linear`` is a single-segment unscaled Q8_0 GGUF linear (fits fused hc_up_gate_mix_q8_0)."""
+    if (
+        linear.bias is not None
+        or getattr(linear, "ggml_scale", None) is not None
+        or type(linear.quant_method.kernel).__name__ != "GgmlLinearKernel"
+    ):
+        return False
+    segs = getattr(linear, "_ggml_segments", None)
+    return bool(segs) and len(segs) == 1 and segs[0].ggml_type == 8  # GGML_TYPE_Q8_0
+
+
 def grouped_plus_one_rms_norm(
     x: torch.Tensor, weight: torch.Tensor, eps: float, num_groups: int
 ) -> torch.Tensor:
@@ -160,6 +172,17 @@ class GatedResidual(BaseOP):
         comm = get_p2p_comm() if fused else None
         if comm is not None and down.weight.shape[0] % 4 == 0 and self.hidden_size % 4 == 0:
             return self._mix_sharded(rn, comm, down.weight, up.weight)
+        # GGUF Q8_0 decode/verify fast path: fused hc_silu -> up GEMV -> hc_gate_mix (no P2P split: Q8_0 hc is half the bytes of bf16, so 2 all-gathers per block cost more than they save).
+        if (
+            rn.dim() == 2 and 1 <= rn.shape[0] <= 4 and rn.is_contiguous()
+            and rn.dtype == torch.bfloat16 and _q8_0_ggml(up) and self.lowrank % 32 == 0
+        ):
+            from freetoken.kernel import ggml
+            from freetoken.layers.quantization.ggml_types import segment_param
+
+            w_up = getattr(up, segment_param(0))[: up._ggml_segments[0].rows]
+            lora, s = self._down(rn)
+            return ggml.hc_up_gate_mix_q8_0(lora, w_up, rn, self.hc_count), s
         lora, s = self._down(rn)
         if (
             rn.dim() == 2 and rn.shape[0] == 1 and rn.is_contiguous()

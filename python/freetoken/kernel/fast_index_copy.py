@@ -239,6 +239,7 @@ def fast_index_exchange_multi_jit(
     write_back: torch.Tensor,
     num_indices: torch.Tensor,
     *,
+    host_strides: torch.Tensor | None = None,
     num_threads: int = 512,
     blocks_per_bank: int = 2,
 ) -> None:
@@ -254,7 +255,7 @@ def fast_index_exchange_multi_jit(
     module = _jit_fast_index_exchange_multi_module(
         num_threads=num_threads, blocks_per_bank=blocks_per_bank
     )
-    module.launch(slot_ptrs, host_ptrs, feat_bytes, slots, rows, store_rows, write_back, num_indices)
+    module.launch(slot_ptrs, host_ptrs, feat_bytes, slots, rows, store_rows, write_back, num_indices, host_strides)
 
 
 def update_copy_flag_jit(sync_flag: torch.Tensor, delta: int) -> None:

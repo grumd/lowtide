@@ -83,8 +83,8 @@ Quality (KLD vs BF16, [dataset](https://huggingface.co/datasets/jyohukuchan/qwen
 <summary>Benchmark settings</summary>
 
 - **Lowtide:** `scripts/serve.sh` defaults (`GPUS=0` for 1 GPU) + MTP flags above. Decode = 1024-token prose reply at temp 1.0 (mean of 3); MTP scores the same KLD (0.095).
-- **llama.cpp (b12428):** 2 GPUs `-cmoe --moe-cache-mib 16000 --moe-cache-cpu-share 0.9 -ub 4096 -b 4096 -ts 1,1 -fa on -lm none`; 1 GPU `-cmoe --moe-cache-mib 5000 --moe-cache-cpu-share 0.9 -ub 2048 -b 2048 -fa on -lm none`.
-- **Strata (0.2.9):** setup config for unsloth files (`--spec 4`, `STRATA_ROUTE_TAIL_SKIP=0`; MTP with `--mtp <draft layer> --spec 4 --spec-min-p 0.5`).
+- **llama.cpp (b12679):** 2 GPUs `-cmoe --moe-cache-mib 16000 --moe-cache-cpu-share 0.9 -ub 4096 -b 4096 -ts 1,1 -fa on -lm none`; 1 GPU `-cmoe --moe-cache-mib 5000 --moe-cache-cpu-share 0.9 -ub 2048 -b 2048 -fa on -lm none`.
+- **Strata (0.2.21):** setup config for unsloth files (`--spec 4`, `STRATA_ROUTE_TAIL_SKIP=0`; MTP with `--mtp <draft layer> --spec 4 --spec-min-p 0.5`).
 
 </details>
 

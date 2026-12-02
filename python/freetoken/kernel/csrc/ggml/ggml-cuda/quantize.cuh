@@ -16,12 +16,13 @@ typedef void (*quantize_cuda_t)(
         ggml_type type_src0, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
         int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
 
-// FreeToken: src_t is float, nv_bfloat16 or half
+// FreeToken: src_t is float, nv_bfloat16 or half; active_count != nullptr exits early when *active_count == 0
 template <typename src_t>
 void quantize_row_q8_1_cuda(
         const src_t * x, const int32_t * ids, void * vy,
         ggml_type type_src0, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
-        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
+        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream,
+        const int64_t * active_count = nullptr);
 
 template <typename src_t>
 void quantize_mmq_q8_1_cuda(

@@ -656,3 +656,108 @@ def test_parse_args_caps_the_prefill_batch_by_an_explicit_max_prefill_length(arg
     with patch("freetoken.utils.cached_load_hf_config", lambda _path: _HF()):
         args = parse_args(["--model", "/models/anon", *argv])[0]
     assert (args.max_extend_tokens, args.prefill_batch_min, args.prefill_batch_max) == want
+
+
+@CUDA
+def test_multi_pool_elastic_with_tail_padding_and_staging():
+    from freetoken.distributed import set_tp_info, try_get_tp_info
+    from freetoken.engine.elastic import ElasticVram
+    from freetoken.kernel.pinned import alloc_pinned_tensor
+    from freetoken.kvcache.mha_pool import elastic_tier_allocator
+    from freetoken.kvcache.qsa_pool import QSAKVCache
+    from freetoken.moe.offload_cache import OffloadMoeCache
+
+    if try_get_tp_info() is None:
+        set_tp_info(rank=0, size=1)
+    dev = torch.device("cuda", torch.cuda.current_device())
+    num_layers, num_experts = 4, 16
+    # Pool 0 (layers 0, 1): wider rows; Pool 1 (layers 2, 3): narrower rows; both with MMQ tail padding.
+    row_bytes = [(65536, 32768), (65536, 32768), (32768, 16384), (32768, 16384)]
+    gen = torch.Generator().manual_seed(42)
+    sources = {
+        "gate_up": [alloc_pinned_tensor(num_experts, row_bytes[l][0], dtype=torch.uint8) for l in range(num_layers)],
+        "down": [alloc_pinned_tensor(num_experts, row_bytes[l][1], dtype=torch.uint8) for l in range(num_layers)],
+    }
+    for l in range(num_layers):
+        sources["gate_up"][l].copy_(torch.randint(0, 256, (num_experts, row_bytes[l][0]), dtype=torch.uint8, generator=gen))
+        sources["down"][l].copy_(torch.randint(0, 256, (num_experts, row_bytes[l][1]), dtype=torch.uint8, generator=gen))
+
+    el = ElasticVram(
+        dev, min_pages=64, step_pages=32, floor_slots=16, cap_slots=64, cap_pages=512,
+        pool_floors=[8, 8], pool_caps=[32, 32], pool_weights=[2.0, 2.0],
+    )
+    cache = OffloadMoeCache(
+        num_layers=num_layers, num_experts=num_experts, cache_size=64, device=dev,
+        quant_format="gguf", prefill_overlap=True, prefill_hit_d2d=True,
+        pool_of_layer=[0, 0, 1, 1], pool_sizes=[32, 32],
+        bank_alloc=el.bank, active_slots=el.pool_slots,
+    )
+    el.cache = cache
+    cache._elastic = el
+    cache.set_bank_sources(
+        sources,
+        layer_tags=[("ggml", "Q6_K", "Q4_K"), ("ggml", "Q6_K", "Q4_K"), ("ggml", "Q4_K", "Q2_0"), ("ggml", "Q4_K", "Q2_0")],
+        row_tail_bytes={"gate_up": [256, 256, 128, 128], "down": [128, 128, 64, 64]},
+    )
+    with elastic_tier_allocator(el.kv_tier):
+        kv = QSAKVCache(
+            num_kv_heads=1, num_layers=8, head_dim=256, num_pages=513, page_size=64,
+            dtype=torch.bfloat16, device=dev, index_head_dim=128, num_index_layers=2,
+            index_ratio=4, num_req_slots=2, layer_ids=[1, 3, 5, 7], kv_tier_cells=0,
+        )
+    el.finalize(32 << 20, 0, 0, None)
+    assert cache._per_pool_banks
+    assert el.pool_slots == cache.pool_active_slots
+    assert el.slots > 16
+
+    # Populate both pools via decode
+    for _ in range(20):
+        for l in range(num_layers):
+            ids = torch.randint(0, num_experts, (1, 4), dtype=torch.int32, device=dev)
+            cache.ensure_experts(l, ids)
+            cache.copy_missing()
+
+    # Verify MMQ tails on every pool tensor are zero
+    for p in range(2):
+        for t, row, tail in el._pool_banks[p]:
+            act = el.pool_slots[p] * row
+            assert int(t._bytes[act : act + tail].count_nonzero()) == 0
+
+    # Streamed overlap prefill acquires staging, verifies every layer, and releases staging back
+    cache.begin_prefill()
+    assert el._stage_buffers == 2
+    for l in range(num_layers):
+        cache.prefetch_prefill_layer(l)
+        cache.prefetch_prefill_layer(l + 1)
+        views = cache.wait_prefill_layer(l)
+        torch.cuda.synchronize()
+        assert torch.equal(views[0].cpu(), sources["gate_up"][l])
+        assert torch.equal(views[1].cpu(), sources["down"][l])
+        cache.release_prefill_layer(l)
+    assert el._stage_buffers == 0
+
+    # Grow KV, verify pools shrink proportionally and resident experts stay intact, then shrink KV back
+    s_before = list(el.pool_slots)
+    old_p, new_p = el.grow(32)
+    assert new_p > old_p and el.pool_slots[0] <= s_before[0] and el.pool_slots[1] <= s_before[1]
+    s_shrunk = list(el.pool_slots)
+    # Poison the newly grown KV pages (0xFF -> fp16 NaN) before returning their chunks to the pools.
+    for layer in (1, 3, 5, 7):
+        kv.k_cache(layer)[old_p:new_p].view(torch.uint8).fill_(0xFF)
+    for p, l0 in ((0, 0), (1, 2)):
+        id_of_slot, _ = cache.pool_state(l0)
+        views = cache.pool_bank_views(l0)
+        for slot, gid in enumerate(id_of_slot.tolist()):
+            if gid >= 0:
+                layer, e = divmod(gid, num_experts)
+                assert torch.equal(views[0][slot].cpu(), sources["gate_up"][layer][e])
+                assert torch.equal(views[1][slot].cpu(), sources["down"][layer][e])
+    el.shrink(old_p)
+    assert el.pool_slots == s_before
+    # Recycled chunks returned to MMQ pools (tail > 0) must be zeroed so MMQ over-reads never see NaN scales.
+    for p in range(2):
+        if s_before[p] > s_shrunk[p]:
+            for t, row, tail in el._pool_banks[p]:
+                if tail > 0:
+                    assert int(t._bytes[s_shrunk[p] * row : s_before[p] * row + tail].count_nonzero()) == 0
+    _no_leak(el)

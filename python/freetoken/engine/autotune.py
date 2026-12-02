@@ -206,15 +206,33 @@ class Probe:
         return max(tokens, 1.0) * skew * num_experts / top_k
 
 
+def _dominant_pool_layer(cache) -> int:
+    """First layer of the pool with the most MoE layers (avoids higher-precision layer-0 outliers)."""
+    pools = getattr(cache, "pool_of_layer", None)
+    if not pools:
+        return 0
+    counts: dict[int, int] = {}
+    for p in pools:
+        counts[p] = counts.get(p, 0) + 1
+    dom = max(counts, key=lambda p: counts[p])
+    return pools.index(dom)
+
+
 def probe(cache, group) -> Probe | None:
-    """Time an expert fetch and the CPU prefill kernel (layer 0, ``top_k`` experts at 1 and 32
-    tokens, fresh experts each time so none sits in the CPU cache), max-reduced over the ranks.
+    """Time an expert fetch and the CPU prefill kernel (dominant pool layer, ``top_k`` experts at 1
+    and 32 tokens, fresh experts each time so none sits in the CPU cache), max-reduced over the ranks.
     None without the CPU prefill executor."""
     cpu = cache.cpu_prefill
     if cpu is None:
         return None
+    layer = _dominant_pool_layer(cache)
     n = 8
-    expert = int(sum(t[0].nbytes for t in cache.bank_sources.values()) // cache.num_experts)
+    # Mean expert size across all layers (equals layer's size for single-pool models; avoids
+    # underestimating PCIe cost on mixed-quant GGUF where heavier pools dominate H2D traffic).
+    expert = int(
+        sum(t[l].nbytes for t in cache.bank_sources.values() for l in range(cache.num_layers))
+        // (cache.num_layers * cache.num_experts)
+    )
     host = torch.empty(n * expert, dtype=torch.uint8, pin_memory=True)
     dst = torch.empty_like(host, device=cache.device)
     # An idle GPU parks its PCIe link low (an RTX 3080 at x8 gen4: 1.7 GB/s at first, 13 GB/s
@@ -243,9 +261,9 @@ def probe(cache, group) -> Probe | None:
         for _ in range(3):
             experts = torch.arange(first[0], first[0] + k, device=cache.device) % cache.num_experts
             first[0] += k
-            rows.copy_(cache.cpu_rows(0, experts).to(torch.int32).cpu().expand(tokens, k))
+            rows.copy_(cache.cpu_rows(layer, experts).to(torch.int32).cpu().expand(tokens, k))
             t0 = time.perf_counter()
-            cpu.forward(0, x, rows, w, y)
+            cpu.forward(layer, x, rows, w, y)
             best = min(best, (time.perf_counter() - t0) * 1e6 / k)
         return best
 
@@ -303,6 +321,11 @@ class AutoTune:
 
     def before(self, batch, graph: bool):
         self._harvest()
+        if getattr(batch, "phase", None) == "verify" and self.vshare is not None and graph:
+            self.prev = None
+            start = torch.cuda.Event(enable_timing=True)
+            start.record()
+            return ("verify", getattr(batch, "rows_per_req", None) or 1, self.vapplied, start)
         if batch.is_decode and self.share is not None and graph:
             if self.share.cand is not None:
                 self.stalled += 1
